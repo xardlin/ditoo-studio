@@ -1,0 +1,268 @@
+"""Unit & API smoke tests for apps/ditoo-studio (no physical hardware needed)."""
+from __future__ import annotations
+
+import struct
+import sys
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
+from starlette.testclient import TestClient
+
+STUDIO_DIR = Path(__file__).resolve().parent.parent
+if str(STUDIO_DIR) not in sys.path:
+    sys.path.insert(0, str(STUDIO_DIR))
+
+import protocol  # noqa: E402
+import themes  # noqa: E402
+from media_import import MediaLibrary, convert_upload_to_frames  # noqa: E402
+from server import StudioController, create_app  # noqa: E402
+from weather_text import StudioSettings, render_scrolling_text, scheduled_brightness  # noqa: E402
+
+
+def test_ble_envelope_and_response_parser():
+    wire = protocol.encode_ble_envelope(protocol.OP_GET_VOLUME, b"", 0x0101)
+    assert wire[:4] == bytes([0xFE, 0xEF, 0xAA, 0x55])
+    length = struct.unpack_from("<H", wire, 4)[0]
+    seq = struct.unpack_from(">H", wire, 6)[0]
+    assert length == 8
+    assert seq == 0x0101
+    assert struct.unpack_from("<H", wire, len(wire) - 2)[0] == protocol.checksum16(wire[4:-2])
+
+    # Round-trip a transport ACK response (0x04, 0x33, 0x55, seq_lo, 0, 0, 0)
+    inner = bytes([0x04, 0x33, 0x55, 0x01, 0x00, 0x00, 0x00])
+    body = struct.pack("<H", len(inner) + 2) + inner
+    resp_frame = b"\x01" + body + struct.pack("<H", protocol.checksum16(body)) + b"\x02"
+    resps, rem = protocol.parse_response_stream(resp_frame)
+    assert rem == b""
+    assert len(resps) == 1
+    assert resps[0].original_command == 0x33
+    assert resps[0].ack is True
+    assert resps[0].data == b"\x01\x00\x00\x00"
+
+
+    # Oversized bogus header must not buffer indefinitely
+    bogus = b"\x01\xff\xff" + b"\x00" * 50
+    resps2, rem2 = protocol.parse_response_stream(bogus)
+    assert resps2 == []
+    assert len(rem2) < 3
+
+
+def test_frame_encoding_solid_and_many_colors():
+    solid = bytes([255, 100, 180]) * 256
+    encoded = protocol.encode_frame_rgb(solid, 200)
+    assert encoded[0] == 0xAA
+    length, time_ms, reuse, count = struct.unpack_from("<HHBB", encoded, 1)
+    assert length == len(encoded)
+    assert time_ms == 200
+    assert reuse == 0
+    assert count == 2  # solid frame keeps 2nd dummy color -> 1 bpp
+
+    # 256 unique colors must be quantized down to <= 255
+    uniq = bytearray()
+    for i in range(256):
+        uniq.extend((i, (i * 3) & 255, (255 - i)))
+    enc256 = protocol.encode_frame_rgb(bytes(uniq), 100)
+    assert enc256[6] <= 255
+    assert struct.unpack_from("<H", enc256, 1)[0] == len(enc256)
+
+
+def test_themes_and_clock_dimensions():
+    assert len(themes.THEMES) == 60
+    for tid, (_, _, fn) in themes.THEMES.items():
+        frames = fn()
+        assert frames, f"Theme {tid} returned no frames"
+        for rgb, ms in frames:
+            assert len(rgb) == 768
+            assert ms >= 40
+    for style in ("pastel", "sakura_clock", "space_clock", "neon", "retro", "minimal"):
+        rgb = themes.render_clock_frame(style, temp_c=-3.4, weather_code=71, now=datetime(2026, 12, 22, 12, 34, 56))
+        assert len(rgb) == 768
+    # Upgraded HD weather scene uses 16x16 sprite sheet frames
+    assert len(themes.render_weather_scene(61, hour=14)) >= 8
+
+
+def test_media_import_and_library(tmp_path: Path):
+    # Static wide transparent PNG -> center-cropped 16x16
+    img = Image.new("RGBA", (80, 40), (255, 120, 180, 180))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    frames = convert_upload_to_frames(buf.getvalue(), "heart.png")
+    assert len(frames) == 1 and len(frames[0][0]) == 768
+
+    # Animated 3-frame GIF
+    g1 = Image.new("RGB", (24, 24), (255, 0, 0))
+    g2 = Image.new("RGB", (24, 24), (0, 255, 0))
+    g3 = Image.new("RGB", (24, 24), (0, 0, 255))
+    gbuf = BytesIO()
+    g1.save(gbuf, format="GIF", save_all=True, append_images=[g2, g3], duration=120, loop=0)
+    lib = MediaLibrary(tmp_path)
+    entry = lib.add(gbuf.getvalue(), "rgb.gif")
+    assert entry["frame_count"] == 3
+    assert lib.get_anim_bytes(entry["id"]) is not None
+    assert lib.playlist_ids() == [entry["id"]]
+    assert lib.set_playlist(entry["id"], False) is True
+    assert lib.playlist_ids() == []
+    assert lib.delete(entry["id"]) is True
+
+
+def test_brightness_schedule_and_cyrillic_text():
+    s = StudioSettings(auto_brightness=True, day_brightness=80, evening_brightness=45, night_brightness=12)
+    assert scheduled_brightness(s, hour=12) == 80
+    assert scheduled_brightness(s, hour=20) == 45
+    assert scheduled_brightness(s, hour=2) == 12
+    frames = render_scrolling_text("Привет!", (255, 150, 200))
+    assert len(frames) >= 2 and all(len(rgb) == 768 for rgb, _ in frames)
+
+
+def test_http_api_smoke(tmp_path: Path):
+    import server
+    assert server.DEFAULT_PORT == 18787
+    assert StudioSettings().active_mode == "keep"
+    assert StudioSettings().city == "Петрозаводск"
+    sys.path.insert(0, str(STUDIO_DIR / "bootstrap"))
+    import updater as _upd
+    port_dir = tmp_path / "port_app"
+    port_dir.mkdir()
+    (port_dir / "portable.marker").write_text("1", encoding="utf-8")
+    assert _upd.resolve_state_root(port_dir) == port_dir
+    (port_dir / "VERSION").write_text("1.4.0\n", encoding="utf-8")
+    st_dir = tmp_path / "st"
+    (st_dir / "versions" / "1.3.0").mkdir(parents=True)
+    (st_dir / "versions" / "1.3.0" / "server.py").write_text("# old\n", encoding="utf-8")
+    (st_dir / "state").mkdir(parents=True)
+    (st_dir / "state" / "active.json").write_text('{"version":"1.3.0","release_sequence":4,"use_root":false}', encoding="utf-8")
+    promoted = _upd.load_active(st_dir, port_dir)
+    assert promoted["version"] == "1.4.0" and promoted["use_root"] is True and promoted["previous_version"] == "1.3.0"
+    ctrl = StudioController(data_dir=tmp_path, enable_ble=False)
+    app = create_app(ctrl)
+    with TestClient(app) as client:
+        assert client.get("/").status_code == 200
+        assert client.get("/api/status").status_code == 200
+        t = client.get("/api/themes").json()
+        assert len(t["themes"]) == len(themes.THEMES)
+        # Seeded glam GIFs should appear once and not be re-added after deletion
+        media_items = client.get("/api/media").json()["items"]
+        assert len(media_items) == 8
+        first_id = media_items[0]["id"]
+        assert client.delete(f"/api/media/{first_id}").status_code == 200
+        reloaded = MediaLibrary(tmp_path, seed_dir=STUDIO_DIR / "assets" / "gifs")
+        assert len(reloaded.list()) == 7
+        csrf = client.get("/").text.split('name="ditoo-csrf" content="')[1].split('"')[0]
+        hdr = {"x-ditoo-token": csrf}
+        assert client.post("/api/hardware", json={"kind": "cloud_channel"}, headers=hdr).status_code == 200
+        assert ctrl.settings.active_mode == "cloud"
+        assert client.post("/api/slot", json={"op": "show", "slot": 2}, headers=hdr).status_code == 200
+        assert ctrl.settings.active_mode == "slot" and ctrl.settings.active_id == "2"
+        assert client.post("/api/hardware", json={"kind": "vj", "index": 3}, headers=hdr).status_code == 200
+        assert ctrl.settings.active_mode == "vj" and ctrl.settings.active_id == "3"
+        assert client.post("/api/slot", json={"op": "show", "slot": "bad"}, headers=hdr).status_code == 400
+        assert client.post("/api/hardware", json={"kind": "vj", "index": "bad"}, headers=hdr).status_code == 400
+        assert client.post("/api/theme", json={"id": "cat"}).status_code == 200
+        assert client.post("/api/theme", json={"id": "nope"}).status_code == 400
+        assert client.post("/api/theme", json={"id": "cat"}, headers={"origin": "https://evil.example"}).status_code == 403
+        assert client.post("/api/theme", json={"id": "cat"}, headers={"origin": "http://127.0.0.1.evil.example"}).status_code == 403
+        assert client.post("/api/clock", json={"style": "neon"}).status_code == 200
+        assert client.post("/api/text", json={"text": "Привет!"}).status_code == 200
+        assert client.post("/api/text", json={"text": ""}).status_code == 400
+        assert client.post("/api/controls", json={"action": "brightness", "value": 55}).status_code == 200
+        assert client.post("/api/themes/mix").status_code == 200
+        pr = client.post("/api/paint", json={"pixels": ["#ff80bd"] * 256, "save": True, "name": "testart"})
+        assert pr.status_code == 200 and pr.json()["item"]["frame_count"] == 1
+        assert client.post("/api/paint", json={"pixels": ["#000000"] * 10}).status_code == 400
+
+
+def test_release_verification_and_zip_slip(tmp_path: Path):
+    import json
+    import zipfile
+    from nacl.signing import SigningKey
+    sys.path.insert(0, str(STUDIO_DIR / "bootstrap"))
+    import verify_release
+
+    sk = SigningKey.generate()
+    pub_hex = sk.verify_key.encode().hex()
+
+    good_zip = tmp_path / "good.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("server.py", "# ok\n")
+        zf.writestr("static/index.html", "<h1>hi</h1>")
+
+    manifest = {
+        "product": "ditoo-studio",
+        "version": "1.0.1",
+        "release_sequence": 2,
+        "archive_sha256": verify_release.sha256_file(good_zip),
+        "archive_size": good_zip.stat().st_size,
+        "minimum_bootstrap": 1,
+    }
+    mb = json.dumps(manifest).encode("utf-8")
+    sig = sk.sign(mb).signature
+
+    # Valid manifest + archive
+    assert verify_release.verify_manifest(mb, sig, pubkey_hex=pub_hex, min_sequence=1)["version"] == "1.0.1"
+    verify_release.verify_archive(good_zip, manifest)
+
+    # Tampered signature rejected
+    bad_sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
+    try:
+        verify_release.verify_manifest(mb, bad_sig, pubkey_hex=pub_hex)
+        assert False, "Expected VerificationError"
+    except verify_release.VerificationError:
+        pass
+
+    # Downgrade rejected
+    try:
+        verify_release.verify_manifest(mb, sig, pubkey_hex=pub_hex, min_sequence=5)
+        assert False, "Expected downgrade rejection"
+    except verify_release.VerificationError:
+        pass
+
+    # Safe extract ok
+    out_ok = tmp_path / "extract_ok"
+    verify_release.safe_extract_zip(good_zip, out_ok)
+    assert (out_ok / "server.py").exists()
+
+    # Zip-slip rejected
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", "boom")
+    try:
+        verify_release.safe_extract_zip(evil_zip, tmp_path / "extract_evil")
+        assert False, "Expected zip-slip rejection"
+    except verify_release.VerificationError:
+        pass
+
+
+def test_diagnostics_and_health(tmp_path: Path):
+    import re
+    import diagnostics
+    san = diagnostics.sanitize_text(r"err in C:\Users\Lesya\Desktop\app /bot12345:ABC-xyz/ AA:BB:CC:DD:EE:FF token=secret123")
+    assert "Lesya" not in san
+    assert "ABC-xyz" not in san
+    assert "AA:BB:CC" not in san
+    assert "secret123" not in san
+
+    # Hardware command encoders
+    assert protocol.build_show_slot(1)[1][0] == protocol.OP_EXTENDED
+    assert protocol.build_game(5) == (protocol.OP_GAME, bytes([1, 5]))
+    assert protocol.build_game(0) == (protocol.OP_GAME, bytes([0, 0]))
+    assert protocol.build_sleep(30, 3, 40)[0] == protocol.OP_SLEEP
+
+    ctrl = StudioController(data_dir=tmp_path, enable_ble=False)
+    app = create_app(ctrl)
+    with TestClient(app) as client:
+        html = client.get("/").text
+        csrf = re.search(r'name="ditoo-csrf"\s+content="([^"]+)"', html).group(1)
+        hdr = {"X-Ditoo-Token": csrf}
+        h = client.get("/api/health").json()
+        assert h["application"] == "ditoo-studio" and h["ready"] is True
+        d = client.get("/api/diagnostics").json()
+        assert d["ok"] is True and "Ditoo Studio Diagnostics" in d["report"]
+        assert client.post("/api/update/apply").status_code == 403  # missing CSRF token
+        # SSRF blocks on /api/media/url
+        assert client.post("/api/media/url", json={"url": "http://example.com/a.gif"}, headers=hdr).status_code == 400
+        assert client.post("/api/media/url", json={"url": "https://127.0.0.1/a.gif"}, headers=hdr).status_code == 400
+        assert client.post("/api/media/url", json={"url": "https://169.254.169.254/latest"}, headers=hdr).status_code == 400
+        assert client.post("/api/hardware", json={"kind": "game", "id": 3}, headers=hdr).status_code == 200
+        assert client.post("/api/slot", json={"op": "show", "slot": 0}, headers=hdr).status_code == 200

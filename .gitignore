@@ -1,0 +1,13 @@
+# Ditoo Studio artifacts & local user data
+.venv/
+__pycache__/
+*.pyc
+data/
+state/
+versions/
+logs/
+dist/
+*.tmp
+*.key
+.secrets/
+bootstrap/uv.exe
