@@ -1,0 +1,203 @@
+"""Stable immutable launcher for Ditoo Studio (Windows).
+
+Owns single-instance mutex, port discovery, child server healthcheck,
+browser opening AFTER readiness, and offline recovery menu (repair.bat).
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+import webbrowser
+from pathlib import Path
+
+BOOTSTRAP_DIR = Path(__file__).resolve().parent
+APP_ROOT = BOOTSTRAP_DIR.parent
+if str(BOOTSTRAP_DIR) not in sys.path:
+    sys.path.insert(0, str(BOOTSTRAP_DIR))
+
+import updater  # noqa: E402
+
+MUTEX_NAME = "Local\\DitooStudioInstanceMutex"
+
+
+def _acquire_mutex():
+    if os.name != "nt":
+        return None
+    k32 = ctypes.windll.kernel32
+    handle = k32.CreateMutexW(None, False, MUTEX_NAME)
+    if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        if handle:
+            k32.CloseHandle(handle)
+        return False
+    return handle
+
+
+def _pick_free_port(start: int = 8787) -> int:
+    for p in range(start, start + 10):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    raise RuntimeError("Нет свободного порта в диапазоне 8787..8796")
+
+
+def _find_running_port() -> int | None:
+    for p in range(8787, 8797):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{p}/api/health", timeout=0.4) as r:
+                if r.status == 200:
+                    data = json.loads(r.read().decode("utf-8"))
+                    if data.get("application") == "ditoo-studio":
+                        return p
+        except Exception:
+            continue
+    return None
+
+
+def _python_exe() -> str:
+    venv_py = APP_ROOT / ".venv" / "Scripts" / "python.exe"
+    return str(venv_py) if venv_py.exists() else sys.executable
+
+
+EXIT_UPDATE = 42
+
+
+def _run_server(open_browser: bool = True, preferred_port: int = 8787) -> int:
+    mutex = _acquire_mutex()
+    if mutex is False:
+        existing = _find_running_port()
+        if existing and open_browser:
+            webbrowser.open(f"http://127.0.0.1:{existing}")
+        print(f"Ditoo Studio уже запущен (порт {existing or '?'}).")
+        return 0
+
+    port = _pick_free_port(preferred_port)
+    browser_opened = False
+    rollback_tried = False
+    try:
+        while True:
+            active = updater.load_active(APP_ROOT)
+            version = str(active.get("version", "1.0.0"))
+            use_root = bool(active.get("use_root", False))
+            srv_dir = updater.server_dir_for(version, APP_ROOT, use_root=use_root)
+            server_py = srv_dir / "server.py"
+            if not server_py.exists():
+                print(f"[ОШИБКА] Не найден {server_py}. Запустите repair.bat")
+                return 1
+
+            inst_id = uuid.uuid4().hex[:12]
+            env = os.environ.copy()
+            env["DITOO_APP_ROOT"] = str(APP_ROOT)
+            env["DITOO_DATA_DIR"] = str(APP_ROOT / "data")
+            env["DITOO_VERSION"] = version
+            env["DITOO_INSTANCE_ID"] = inst_id
+            env["DITOO_PORT"] = str(port)
+            env["DITOO_SUPERVISED"] = "1"
+            env["PYTHONUTF8"] = "1"
+
+            cmd = [_python_exe(), "-X", "utf8", str(server_py)]
+            proc = subprocess.Popen(cmd, cwd=str(srv_dir), env=env, close_fds=True)
+
+            ready = updater._healthcheck(port, version, inst_id, timeout=25.0)
+            if ready:
+                url = f"http://127.0.0.1:{port}"
+                print(f"Ditoo Studio v{version} запущен: {url}")
+                if open_browser and not browser_opened:
+                    webbrowser.open(url)
+                    browser_opened = True
+            else:
+                print(f"[ВНИМАНИЕ] Сервер v{version} не ответил на /api/health за 25с.")
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=6)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                if active.get("previous_version") and not rollback_tried:
+                    rollback_tried = True
+                    rb_ok, rb_msg = updater.rollback_previous(APP_ROOT)
+                    print(f"[ОТКАТ] {rb_msg}")
+                    if rb_ok:
+                        continue
+                return 1
+
+            try:
+                rc = proc.wait()
+            except KeyboardInterrupt:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return 0
+
+            if rc == EXIT_UPDATE:
+                print("[Ditoo Studio] Установка обновления…")
+                ok, msg = updater.apply_from_github(port=port, restart_after=False)
+                print(f"[Ditoo Studio] {msg}")
+                continue
+            return rc
+    finally:
+        if mutex and os.name == "nt":
+            ctypes.windll.kernel32.CloseHandle(mutex)
+
+
+def _repair_menu() -> int:
+    print("=== Ditoo Studio — Восстановление ===")
+    print("[1] Вернуть предыдущую рабочую версию (без интернета)")
+    print("[2] Скачать и установить последнее обновление с GitHub")
+    print("[3] Установить обновление из локального файла .zip")
+    print("[4] Сохранить диагностику в файл")
+    choice = input("Выберите пункт (1-4): ").strip()
+    if choice == "1":
+        ok, msg = updater.rollback_previous()
+        print(msg)
+        return 0 if ok else 1
+    if choice == "2":
+        ok, msg = updater.apply_from_github()
+        print(msg)
+        return 0 if ok else 1
+    if choice == "3":
+        zp = input("Путь к файлу ditoo-studio-vX.Y.Z.zip: ").strip().strip('"')
+        ok, msg = updater.apply_local_bundle(Path(zp))
+        print(msg)
+        return 0 if ok else 1
+    if choice == "4":
+        out = APP_ROOT / "logs" / "repair_diagnostics.txt"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        info = {
+            "active": updater.load_active(APP_ROOT),
+            "last_update": updater.read_json(APP_ROOT / "state" / "last_update.json", {}),
+            "tx": updater.read_json(APP_ROOT / "state" / "transaction.json", {}),
+            "python": sys.version,
+        }
+        out.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Сохранено в {out}")
+        return 0
+    print("Отмена.")
+    return 0
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--repair", action="store_true")
+    ap.add_argument("--port", type=int, default=8787)
+    args = ap.parse_args()
+    if args.repair:
+        raise SystemExit(_repair_menu())
+    raise SystemExit(_run_server(open_browser=not args.no_browser, preferred_port=args.port))
+
+
+if __name__ == "__main__":
+    main()
