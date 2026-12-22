@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ditoo Studio ✨</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="bg-glow"></div>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>Ditoo Studio</h1>
+        <span id="verBadge" class="ver-badge">v1.0.0</span>
+      </div>
+      <div class="top-right">
+        <a class="pill link-pill" href="https://t.me/Divolesyabot" target="_blank" rel="noopener">💬 @Divolesyabot</a>
+        <div id="connPill" class="pill pill-wait">
+          <span class="dot"></span>
+          <span id="connText">Поиск колонки…</span>
+        </div>
+      </div>
+    </header>
+
+    <div id="updateBanner" class="update-banner" hidden>
+      <div>
+        <strong id="updateTitle">✨ Доступно обновление</strong>
+        <div id="updateNotes" class="update-notes"></div>
+      </div>
+      <button id="applyUpdateBtn" class="btn btn-accent">Обновить</button>
+    </div>
+
+    <section class="hero">
+      <div class="screen-card">
+        <div class="monitor-bezel">
+          <canvas id="previewCanvas" width="256" height="256"></canvas>
+        </div>
+        <div class="screen-meta">
+          <div id="activeLabel" class="active-label">🌸 Сакура</div>
+          <div id="weatherBadge" class="weather-badge">Погода: загрузка…</div>
+        </div>
+        <div class="quick-row">
+          <button class="btn btn-soft" data-action="keyboard">⌨️ Подсветка</button>
+          <button class="btn btn-soft" data-action="reconnect">🔄 Связь</button>
+          <button class="btn btn-ghost" data-action="screen_off">🌙 Экран выкл</button>
+        </div>
+      </div>
+
+      <div class="panel control-card">
+        <h2>Яркость и режим</h2>
+        <div class="slider-row">
+          <span>Яркость</span>
+          <input id="brightnessRange" type="range" min="5" max="100" value="70" />
+          <span id="brightnessVal" class="mono">70%</span>
+        </div>
+        <label class="toggle-row">
+          <input id="autoBright" type="checkbox" checked />
+          <span>Автояркость по времени суток</span>
+        </label>
+        <div class="grid-3 mini-inputs">
+          <label>День <input id="dayBr" type="number" min="5" max="100" value="75" /></label>
+          <label>Вечер <input id="eveBr" type="number" min="5" max="100" value="40" /></label>
+          <label>Ночь <input id="nightBr" type="number" min="5" max="100" value="15" /></label>
+        </div>
+
+        <hr />
+        <h2>Бегущая строка</h2>
+        <div class="input-row">
+          <input id="marqueeText" type="text" maxlength="48" placeholder="Привет, солнышко! ♥" />
+          <input id="marqueeColor" type="color" value="#ff99cc" title="Цвет текста" />
+          <button id="sendTextBtn" class="btn btn-accent">Показать</button>
+        </div>
+
+        <hr />
+        <h2>Ночник и таймер</h2>
+        <div class="input-row wrap">
+          <input id="nightColor" type="color" value="#ff9b54" title="Цвет ночника" />
+          <button id="nightlightBtn" class="btn btn-soft">💡 Ночник</button>
+          <button class="btn btn-soft" data-viz="0">🎵 Эквалайзер</button>
+          <button class="btn btn-soft" data-timer="25">🍅 25 мин</button>
+          <button class="btn btn-ghost" data-timer="0">Стоп</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="sec-head">
+        <h2>Живые темы</h2>
+        <button id="weatherSceneBtn" class="btn btn-soft">🌤️ Сцена по погоде</button>
+      </div>
+      <div id="themesGrid" class="themes-grid"></div>
+    </section>
+
+    <section class="panel">
+      <div class="sec-head">
+        <h2>Кастомные часы 16×16</h2>
+        <div class="city-row">
+          <input id="cityInput" type="text" placeholder="Москва" />
+          <button id="saveCityBtn" class="btn btn-soft">Сохранить город</button>
+        </div>
+      </div>
+      <div class="clock-grid">
+        <button class="clock-btn" data-clock="pastel">🌷 Пастель + °C</button>
+        <button class="clock-btn" data-clock="neon">⚡ Неон + °C</button>
+        <button class="clock-btn" data-clock="retro">🧡 Ретро + °C</button>
+        <button class="clock-btn" data-clock="minimal">🤍 Минимал + °C</button>
+        <button class="clock-btn" data-clock="native">🕰️ Встроенные Divoom</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="sec-head">
+        <h2>Свои GIF и картинки</h2>
+        <div class="playlist-row">
+          <label>Смена каждые <input id="plInterval" type="number" min="10" max="3600" value="45" /> с</label>
+          <button id="startPlaylistBtn" class="btn btn-accent">▶ Запустить плейлист</button>
+        </div>
+      </div>
+      <label id="dropZone" class="drop-zone">
+        <input id="fileInput" type="file" accept=".gif,.png,.jpg,.jpeg,.webp,.bmp" hidden />
+        <span>Перетащите GIF или картинку сюда (или нажмите, чтобы выбрать)</span>
+        <small>Автоматически обрежет и превратит в анимацию 16×16</small>
+      </label>
+      <div id="mediaGrid" class="media-grid"></div>
+    </section>
+
+    <section class="panel">
+      <div class="sec-head">
+        <h2>Поддержка и обновления</h2>
+        <span id="updateStatus" class="weather-badge"></span>
+      </div>
+      <div class="input-row wrap">
+        <button id="checkUpdateBtn" class="btn btn-soft">🔄 Проверить обновления</button>
+        <button id="copyDiagBtn" class="btn btn-soft">📋 Скопировать диагностику</button>
+        <button id="downloadDiagBtn" class="btn btn-ghost">💾 Скачать отчёт</button>
+        <a class="btn btn-accent" style="text-decoration:none" href="https://t.me/Divolesyabot" target="_blank" rel="noopener">💬 Написать в бот</a>
+      </div>
+    </section>
+
+    <footer id="toast" class="toast" hidden></footer>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

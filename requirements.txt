@@ -1,0 +1,6 @@
+bleak>=3.0
+pillow>=10.0
+starlette>=0.40
+uvicorn>=0.30
+python-multipart>=0.0.12
+pynacl>=1.5
