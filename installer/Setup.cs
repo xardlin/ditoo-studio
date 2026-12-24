@@ -445,6 +445,27 @@ namespace DitooSetup
 
     public class SetupForm : Form
     {
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private static void ApplyDarkTitleBar(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int dark = 1;
+                int hr = DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
+                if (hr != 0) DwmSetWindowAttribute(hwnd, 19, ref dark, sizeof(int));
+                int caption = 0x001B0D12;
+                int text = 0x00F5EDF7;
+                int border = 0x00462B38;
+                DwmSetWindowAttribute(hwnd, 35, ref caption, sizeof(int));
+                DwmSetWindowAttribute(hwnd, 36, ref text, sizeof(int));
+                DwmSetWindowAttribute(hwnd, 34, ref border, sizeof(int));
+            }
+            catch { }
+        }
+
         private readonly string _installDir;
         private readonly CheckBox _chkDesktop;
         private readonly CheckBox _chkAutostart;
@@ -463,7 +484,7 @@ namespace DitooSetup
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(18, 11, 30);
+            BackColor = Color.FromArgb(18, 13, 27);
             ForeColor = Color.FromArgb(245, 232, 248);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
@@ -506,6 +527,12 @@ namespace DitooSetup
             _btnInstall.Click += OnInstallClick;
 
             Controls.AddRange(new Control[] { title, sub, _chkDesktop, _chkAutostart, _chkLaunch, _bar, _status, _btnInstall });
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyDarkTitleBar(Handle);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)

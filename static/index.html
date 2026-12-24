@@ -88,23 +88,61 @@
 
     <section class="panel">
       <div class="sec-head">
-        <h2>Живые темы <span id="themeCount" class="ver-badge">60</span></h2>
-        <div class="input-row wrap">
-          <button id="themeMixBtn" class="btn btn-accent">🔀 Микс тем</button>
-          <button id="weatherSceneBtn" class="btn btn-soft">🌤️ По погоде</button>
+        <h2>Живые темы <span id="themeCount" class="ver-badge">…</span></h2>
+        <div class="input-row wrap theme-tools">
+          <label class="visually-hidden" for="themeSearch">Поиск по темам</label>
+          <input id="themeSearch" class="search-input" type="search" placeholder="🔍 Поиск по темам…" autocomplete="off" />
+          <button id="randomThemeBtn" type="button" class="btn btn-soft">🎲 Случайная</button>
+          <button id="themeMixBtn" type="button" class="btn btn-accent">🔀 Микс тем</button>
+          <button id="weatherSceneBtn" type="button" class="btn btn-soft">🌤️ По погоде</button>
         </div>
       </div>
-      <div id="themeTabs" class="tab-row">
-        <button class="tab-btn active" data-cat="all">Все</button>
-        <button class="tab-btn" data-cat="glam">💖 Bratz &amp; Sailor Moon</button>
-        <button class="tab-btn" data-cat="cute">Милые</button>
-        <button class="tab-btn" data-cat="cozy">Уют</button>
-        <button class="tab-btn" data-cat="nature">Природа</button>
-        <button class="tab-btn" data-cat="weather_hd">Погода HD</button>
-        <button class="tab-btn" data-cat="arcade">Аркады</button>
-        <button class="tab-btn" data-cat="demoscene">Демосцена</button>
+      <div id="themeTabs" class="tab-row" role="group" aria-label="Категории тем">
+        <button type="button" class="tab-btn active" data-cat="all" aria-pressed="true">Все</button>
+        <button type="button" class="tab-btn" data-cat="fav" aria-pressed="false">★ Избранное</button>
+        <button type="button" class="tab-btn" data-cat="glam" aria-pressed="false">💖 Bratz &amp; Sailor Moon</button>
+        <button type="button" class="tab-btn" data-cat="cute" aria-pressed="false">Милые</button>
+        <button type="button" class="tab-btn" data-cat="cozy" aria-pressed="false">Уют</button>
+        <button type="button" class="tab-btn" data-cat="nature" aria-pressed="false">Природа</button>
+        <button type="button" class="tab-btn" data-cat="weather_hd" aria-pressed="false">Погода HD</button>
+        <button type="button" class="tab-btn" data-cat="arcade" aria-pressed="false">Аркады</button>
+        <button type="button" class="tab-btn" data-cat="retro" aria-pressed="false">👾 Ретро</button>
+        <button type="button" class="tab-btn" data-cat="demoscene" aria-pressed="false">Демосцена</button>
       </div>
       <div id="themesGrid" class="themes-grid"></div>
+    </section>
+
+    <section class="panel discover-panel">
+      <div class="sec-head">
+        <h2>🌐 Найти новые темы (880+ живых GIF)</h2>
+        <span id="discoverStatus" class="discover-status" aria-live="polite">Загрузка каталога…</span>
+      </div>
+      <div class="input-row wrap discover-search-row">
+        <label class="visually-hidden" for="discoverSearch">Поиск новых тем и GIF</label>
+        <input id="discoverSearch" class="search-input" type="search" placeholder="котики, любовь, сейлор, магия, клубника…" autocomplete="off" />
+        <button id="discoverBtn" type="button" class="btn btn-accent">Найти</button>
+      </div>
+      <div id="discoverCats" class="tab-row discover-cats" role="group" aria-label="Категории каталога GIF">
+        <button type="button" class="tab-btn active" data-dcat="all" aria-pressed="true">Все</button>
+        <button type="button" class="tab-btn" data-dcat="glam" aria-pressed="false">👑 Гламур</button>
+        <button type="button" class="tab-btn" data-dcat="magic" aria-pressed="false">✨ Магия</button>
+        <button type="button" class="tab-btn" data-dcat="love" aria-pressed="false">💖 Любовь</button>
+        <button type="button" class="tab-btn" data-dcat="animals" aria-pressed="false">🐱 Животные</button>
+        <button type="button" class="tab-btn" data-dcat="food" aria-pressed="false">🍓 Еда</button>
+        <button type="button" class="tab-btn" data-dcat="nature" aria-pressed="false">🌸 Природа</button>
+        <button type="button" class="tab-btn" data-dcat="smileys" aria-pressed="false">😊 Эмоции</button>
+        <button type="button" class="tab-btn" data-dcat="symbols" aria-pressed="false">🎵 Символы</button>
+      </div>
+      <div id="discoverGrid" class="discover-grid"></div>
+      <div class="discover-more-row">
+        <button id="discoverMoreBtn" type="button" class="btn btn-soft" hidden>Показать ещё</button>
+      </div>
+      <p class="discover-tip">
+        Совет: можно также искать пиксель-арт на
+        <a href="https://opengameart.org/" target="_blank" rel="noopener noreferrer">OpenGameArt</a> и
+        <a href="https://lospec.com/" target="_blank" rel="noopener noreferrer">Lospec</a> —
+        перетащите GIF или вставьте любую <code>https://</code> ссылку ниже.
+      </p>
     </section>
 
     <section class="panel">
@@ -195,24 +233,19 @@
         <div class="hw-box">
           <h3>🕰️ Часы (0–18) / Эквалайзер (0–11) / VJ</h3>
           <div class="input-row wrap">
-            <select id="nativeClockSel" class="hw-sel"></select>
-            <button id="nativeClockBtn" class="btn btn-soft">Часы</button>
-            <select id="vizSel" class="hw-sel"></select>
-            <button id="vizBtn" class="btn btn-soft">Звук</button>
-            <select id="vjSel" class="hw-sel"></select>
-            <button id="vjBtn" class="btn btn-soft">VJ</button>
+            <span class="hw-pair"><select id="nativeClockSel" class="hw-sel"></select><button id="nativeClockBtn" class="btn btn-soft">Часы</button></span>
+            <span class="hw-pair"><select id="vizSel" class="hw-sel"></select><button id="vizBtn" class="btn btn-soft">Звук</button></span>
+            <span class="hw-pair"><select id="vjSel" class="hw-sel"></select><button id="vjBtn" class="btn btn-soft">VJ</button></span>
           </div>
         </div>
         <div class="hw-box">
           <h3>🌙 Режим сна и мини-игры</h3>
           <div class="input-row wrap">
-            <select id="sleepSoundSel" class="hw-sel"></select>
-            <button id="sleepStartBtn" class="btn btn-soft">Сон 30м</button>
+            <span class="hw-pair"><select id="sleepSoundSel" class="hw-sel"></select><button id="sleepStartBtn" class="btn btn-soft">Сон 30м</button></span>
             <button id="sleepStopBtn" class="btn btn-ghost">Стоп</button>
           </div>
           <div class="input-row wrap" style="margin-top:6px">
-            <select id="gameSel" class="hw-sel"></select>
-            <button id="gameStartBtn" class="btn btn-accent">Играть</button>
+            <span class="hw-pair"><select id="gameSel" class="hw-sel"></select><button id="gameStartBtn" class="btn btn-accent">Играть</button></span>
             <button id="gameExitBtn" class="btn btn-ghost">Выход</button>
           </div>
         </div>
@@ -236,7 +269,7 @@
       </label>
     </section>
 
-    <footer id="toast" class="toast" hidden></footer>
+    <footer id="toast" class="toast" role="status" aria-live="polite" hidden></footer>
   </main>
   <script src="/static/app.js"></script>
 </body>

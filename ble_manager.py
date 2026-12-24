@@ -56,6 +56,8 @@ class DitooBleManager:
         self._disconnect_event = asyncio.Event()
         self._supervisor_task: asyncio.Task | None = None
         self._upload_gen = 0
+        self._last_anim_ok = True
+        self._last_anim_superseded: bool = False
 
     @property
     def connected(self) -> bool:
@@ -166,10 +168,15 @@ class DitooBleManager:
         self._ack_ok = False
         self._ack_event.clear()
         wire = protocol.encode_ble_envelope(opcode, payload, seq)
-        for chunk in protocol.chunk_bytes(wire, self._chunk_size):
+        chunks = protocol.chunk_bytes(wire, self._chunk_size)
+        for idx, chunk in enumerate(chunks):
             await client.write_gatt_char(protocol.WRITE_UUID, chunk, response=not self._use_wwr)
+            if idx < len(chunks) - 1:
+                await asyncio.sleep(0.015)
         try:
             await asyncio.wait_for(self._ack_event.wait(), timeout=timeout)
+            if not self._ack_ok:
+                log.warning("NACK op=0x%02x seq=0x%04x", opcode, seq)
             return self._ack_ok
         except TimeoutError:
             log.warning("ACK timeout op=0x%02x seq=0x%04x", opcode, seq)
@@ -229,6 +236,13 @@ class DitooBleManager:
                     fw = await self._query_firmware_locked()
                     if fw:
                         self.status.firmware = fw
+                    log.info(
+                        "BLE connected: mtu_size=%d chunk_size=%d use_wwr=%s fw=%s",
+                        self.status.mtu_size,
+                        self._chunk_size,
+                        self._use_wwr,
+                        self.status.firmware or "unknown",
+                    )
                     await self._send_locked(*protocol.build_datetime())
 
                 self.status.state = "connected"
@@ -292,28 +306,73 @@ class DitooBleManager:
         op, payload = protocol.build_still_command(rgb_bytes)
         return await self.send_command(op, payload)
 
-    async def send_animation(self, anim_bytes: bytes, inter_packet_delay: float = 0.03) -> bool:
+    async def _abort_animation_locked(self) -> None:
         if not self.connected:
+            return
+        try:
+            await self._send_locked(protocol.OP_ANIMATION, bytes([2]), timeout=1.0)
+        except Exception:
+            pass
+
+    async def send_animation(self, anim_bytes: bytes, inter_packet_delay: float = 0.04) -> bool:
+        if not self.connected:
+            self._last_anim_ok = False
+            self._last_anim_superseded = False
             return False
         self._upload_gen += 1
         my_gen = self._upload_gen
         cmds = protocol.build_animation_commands(anim_bytes)
         async with self._write_lock:
-            if my_gen != self._upload_gen:
+            if not self.connected:
+                self._last_anim_ok = False
+                self._last_anim_superseded = False
                 return False
-            for idx, (op, payload) in enumerate(cmds):
-                if my_gen != self._upload_gen or not self.connected:
-                    try:
-                        await self._send_locked(protocol.OP_ANIMATION, bytes([2]), timeout=1.0)
-                    except Exception:
-                        pass
-                    return False
-                ok = await self._send_locked(op, payload, timeout=4.0)
-                if not ok:
-                    return False
-                if inter_packet_delay > 0 and idx < len(cmds) - 1:
-                    await asyncio.sleep(inter_packet_delay)
-            return True
+            if my_gen != self._upload_gen:
+                self._last_anim_ok = False
+                self._last_anim_superseded = True
+                return False
+            self._last_anim_superseded = False
+            try:
+                for idx, (op, payload) in enumerate(cmds):
+                    if my_gen != self._upload_gen or not self.connected:
+                        superseded = self.connected and my_gen != self._upload_gen
+                        await self._abort_animation_locked()
+                        self._last_anim_ok = False
+                        self._last_anim_superseded = superseded
+                        return False
+                    ok = await self._send_locked(op, payload, timeout=4.0)
+                    if not ok and op == protocol.OP_ANIMATION and my_gen == self._upload_gen and self.connected:
+                        log.warning("Retrying animation packet %d/%d after ACK failure", idx + 1, len(cmds))
+                        await asyncio.sleep(inter_packet_delay)
+                        if my_gen != self._upload_gen or not self.connected:
+                            superseded = self.connected and my_gen != self._upload_gen
+                            await self._abort_animation_locked()
+                            self._last_anim_ok = False
+                            self._last_anim_superseded = superseded
+                            return False
+                        ok = await self._send_locked(op, payload, timeout=4.0)
+                    if not ok:
+                        superseded = self.connected and my_gen != self._upload_gen
+                        await self._abort_animation_locked()
+                        self._last_anim_ok = False
+                        self._last_anim_superseded = superseded
+                        return False
+                    if inter_packet_delay > 0 and idx < len(cmds) - 1:
+                        await asyncio.sleep(inter_packet_delay)
+                self._last_anim_ok = True
+                self._last_anim_superseded = False
+                return True
+            except asyncio.CancelledError:
+                await self._abort_animation_locked()
+                self._last_anim_ok = False
+                self._last_anim_superseded = False
+                raise
+            except Exception as exc:
+                log.warning("Animation upload error: %s", exc)
+                await self._abort_animation_locked()
+                self._last_anim_ok = False
+                self._last_anim_superseded = False
+                return False
 
     async def save_slot(self, slot: int, anim_bytes: bytes) -> bool:
         if not self.connected:

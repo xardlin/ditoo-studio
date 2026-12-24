@@ -62,32 +62,147 @@ async function api(url, opts = {}) {
 }
 
 let currentCat = "all";
+let themeQuery = "";
+let favoriteThemes = new Set();
+let favoriteSig = "";
+let activeThemeId = "";
+let lastActiveSig = "";
+
+function describeActiveState(s) {
+  const mode = s.active_mode || "";
+  const id = s.active_id || "";
+  if (mode === "theme") {
+    const t = themesCache.find((item) => item.id === id);
+    return t ? `${t.emoji} ${t.title}` : (id ? `Тема: ${id}` : "Живая тема");
+  }
+  if (mode === "theme_mix") return "🔀 Микс живых тем";
+  if (mode === "weather") return "🌤️ Сцена по погоде";
+  if (mode === "playlist") return "▶ Плейлист";
+  if (mode === "clock") return "🕰️ Часы";
+  if (mode === "text") return "✍️ Бегущая строка";
+  if (mode === "media") return "🖼️ Свой GIF";
+  if (mode === "paint") return "🎨 Мой рисунок";
+  if (mode === "cloud") return "☁️ Родные гифки";
+  if (mode === "custom_channel") return "🖼️ Мои слоты";
+  if (mode === "slot") return id ? `💾 Слот памяти ${Number(id) + 1}` : "💾 Слот памяти";
+  if (mode === "vj") return "🎬 VJ-эффект";
+  if (mode === "off") return "🌙 Экран выкл";
+  if (mode === "keep") return "Готово";
+  return id || "Готово";
+}
+
+function syncThemeActiveCards() {
+  document.querySelectorAll("#themesGrid .theme-card").forEach((el) => {
+    el.classList.toggle("active", Boolean(activeThemeId) && el.dataset.id === activeThemeId);
+  });
+}
+
+function updateFavButtonState(btn, theme) {
+  const isFav = favoriteThemes.has(theme.id);
+  btn.classList.toggle("is-fav", isFav);
+  btn.textContent = isFav ? "★" : "☆";
+  btn.setAttribute("aria-pressed", String(isFav));
+  btn.setAttribute("aria-label", isFav ? `Убрать «${theme.title}» из избранного` : `Добавить «${theme.title}» в избранное`);
+  btn.title = isFav ? "Убрать из избранного" : "В избранное";
+}
+
+function syncThemeFavoriteButtons() {
+  document.querySelectorAll("#themesGrid .theme-fav-btn").forEach((btn) => {
+    const t = themesCache.find((item) => item.id === btn.dataset.id);
+    if (t) updateFavButtonState(btn, t);
+  });
+}
+
+async function applyTheme(t) {
+  try {
+    await api("/api/theme", { method: "POST", body: JSON.stringify({ id: t.id }) });
+    activeThemeId = t.id;
+    lastActiveSig = `theme:${t.id}`;
+    syncThemeActiveCards();
+    $("activeLabel").textContent = `${t.emoji} ${t.title}`;
+    setPreview(t.preview, t.delay_ms);
+    toast(`Тема: ${t.title}`);
+    refreshStatus();
+  } catch (e) { toast(e.message); }
+}
+
+async function toggleThemeFavorite(t, btn) {
+  btn.disabled = true;
+  try {
+    const res = await api("/api/themes/favorite", { method: "POST", body: JSON.stringify({ id: t.id }) });
+    const favs = Array.isArray(res.favorites) ? res.favorites : [];
+    favoriteThemes = new Set(favs);
+    favoriteSig = [...favoriteThemes].sort().join(",");
+    const nowFav = favoriteThemes.has(t.id);
+    toast(nowFav ? `★ В избранном: ${t.title}` : `Убрано из избранного: ${t.title}`);
+    if (currentCat === "fav") {
+      renderThemesGrid();
+    } else {
+      updateFavButtonState(btn, t);
+    }
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 function renderThemesGrid() {
   const grid = $("themesGrid");
-  grid.innerHTML = "";
-  const list = themesCache.filter((t) => currentCat === "all" || t.category === currentCat);
-  if ($("themeCount")) $("themeCount").textContent = String(themesCache.length);
+  grid.replaceChildren();
+  const q = themeQuery.trim().toLowerCase();
+  const list = themesCache.filter((t) => {
+    const catOk = currentCat === "all"
+      ? true
+      : currentCat === "fav"
+        ? favoriteThemes.has(t.id)
+        : t.category === currentCat;
+    if (!catOk) return false;
+    if (!q) return true;
+    const hay = `${t.title || ""} ${t.id || ""} ${t.category || ""} ${t.emoji || ""}`.toLowerCase();
+    return hay.includes(q);
+  });
+  const total = themesCache.length;
+  const filtered = currentCat !== "all" || q.length > 0;
+  if ($("themeCount")) $("themeCount").textContent = filtered ? `${list.length} / ${total}` : String(total);
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "themes-empty";
+    empty.textContent = currentCat === "fav" && !q
+      ? "В избранном пока пусто — нажмите ☆ на любой теме"
+      : "Темы не найдены — попробуйте другой запрос";
+    grid.appendChild(empty);
+    return;
+  }
   for (const t of list) {
-    const btn = document.createElement("button");
-    btn.className = "theme-card";
-    btn.dataset.id = t.id;
+    const card = document.createElement("div");
+    card.className = "theme-card";
+    card.dataset.id = t.id;
+    card.classList.toggle("active", Boolean(activeThemeId) && t.id === activeThemeId);
+
+    const applyBtn = document.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.className = "theme-apply";
     const cv = document.createElement("canvas");
     cv.width = 64; cv.height = 64;
     drawMatrix(cv, t.thumb);
     const label = document.createElement("span");
     label.textContent = `${t.emoji} ${t.title}`;
-    btn.append(cv, label);
-    btn.onclick = async () => {
-      try {
-        await api("/api/theme", { method: "POST", body: JSON.stringify({ id: t.id }) });
-        $("activeLabel").textContent = `${t.emoji} ${t.title}`;
-        setPreview(t.preview, t.delay_ms);
-        toast(`Тема: ${t.title}`);
-        refreshStatus();
-      } catch (e) { toast(e.message); }
+    applyBtn.append(cv, label);
+    applyBtn.onclick = () => applyTheme(t);
+
+    const favBtn = document.createElement("button");
+    favBtn.type = "button";
+    favBtn.className = "theme-fav-btn";
+    favBtn.dataset.id = t.id;
+    updateFavButtonState(favBtn, t);
+    favBtn.onclick = (e) => {
+      e.stopPropagation();
+      toggleThemeFavorite(t, favBtn);
     };
-    grid.appendChild(btn);
+
+    card.append(applyBtn, favBtn);
+    grid.appendChild(card);
   }
 }
 
@@ -97,11 +212,18 @@ async function loadThemes() {
   renderThemesGrid();
 }
 
+let savedDiscoverMap = new Map();
+
 async function loadMedia() {
   const data = await api("/api/media");
   const grid = $("mediaGrid");
-  grid.innerHTML = "";
-  for (const item of data.items || []) {
+  const items = data.items || [];
+  savedDiscoverMap = new Map();
+  for (const item of items) {
+    if (item.source_key) savedDiscoverMap.set(String(item.source_key), String(item.id));
+  }
+  grid.replaceChildren();
+  for (const item of items) {
     const card = document.createElement("div");
     card.className = "media-card";
     const cv = document.createElement("canvas");
@@ -114,37 +236,60 @@ async function loadMedia() {
     actions.className = "media-actions";
 
     const play = document.createElement("button");
+    play.type = "button";
     play.className = "btn btn-soft";
     play.textContent = "▶";
     play.title = "Показать";
+    play.setAttribute("aria-label", `Показать ${item.name}`);
     play.onclick = async () => {
-      await api(`/api/media/${item.id}/play`, { method: "POST" });
-      toast(`Показываю: ${item.name}`);
-      refreshStatus();
+      try {
+        await api(`/api/media/${item.id}/play`, { method: "POST" });
+        toast(`Показываю: ${item.name}`);
+        refreshStatus();
+      } catch (e) {
+        toast(e.message || "Не удалось показать GIF");
+      }
     };
 
     const pl = document.createElement("button");
+    pl.type = "button";
     pl.className = item.in_playlist ? "btn btn-accent" : "btn btn-ghost";
     pl.textContent = item.in_playlist ? "★" : "☆";
-    pl.title = "В плейлист";
+    pl.title = item.in_playlist ? "Убрать из плейлиста" : "В плейлист";
+    pl.setAttribute("aria-label", item.in_playlist ? `Убрать ${item.name} из плейлиста` : `Добавить ${item.name} в плейлист`);
     pl.onclick = async () => {
-      await api(`/api/media/${item.id}/playlist`, { method: "POST", body: JSON.stringify({ in_playlist: !item.in_playlist }) });
-      loadMedia();
+      try {
+        await api(`/api/media/${item.id}/playlist`, { method: "POST", body: JSON.stringify({ in_playlist: !item.in_playlist }) });
+        await loadMedia();
+      } catch (e) {
+        toast(e.message || "Не удалось обновить плейлист");
+      }
     };
 
     const del = document.createElement("button");
-    del.className = "btn btn-ghost";
-    del.textContent = "✕";
+    del.type = "button";
+    del.className = "btn btn-danger";
+    del.textContent = "🗑";
     del.title = "Удалить";
+    del.setAttribute("aria-label", `Удалить ${item.name}`);
     del.onclick = async () => {
-      await api(`/api/media/${item.id}`, { method: "DELETE" });
-      loadMedia();
+      del.disabled = true;
+      try {
+        await api(`/api/media/${item.id}`, { method: "DELETE" });
+        toast(`Удалено: ${item.name}`);
+        await loadMedia();
+        await refreshStatus();
+      } catch (e) {
+        toast(e.message || "Не удалось удалить GIF");
+        del.disabled = false;
+      }
     };
 
     actions.append(play, pl, del);
     card.append(cv, name, actions);
     grid.appendChild(card);
   }
+  syncDiscoverSavedButtons();
 }
 
 let initializedSettings = false;
@@ -154,8 +299,9 @@ async function refreshStatus() {
     const pill = $("connPill");
     const ble = st.ble || {};
     pill.className = "pill " + (ble.state === "connected" ? "pill-ok" : ble.state === "error" ? "pill-err" : "pill-wait");
+    pill.title = ble.message || ble.device_name || "";
     $("connText").textContent = ble.state === "connected"
-      ? `Подключено (${ble.firmware ? "FW " + ble.firmware : "BLE"})`
+      ? `${ble.device_name || "DitooPro-Light"} (${ble.firmware ? "FW " + ble.firmware : "BLE"})`
       : (ble.message || "Не подключено");
 
     const w = st.weather || {};
@@ -186,9 +332,29 @@ async function refreshStatus() {
       initializedSettings = true;
     }
 
-    document.querySelectorAll(".theme-card").forEach((el) => {
-      el.classList.toggle("active", s.active_mode === "theme" && el.dataset.id === s.active_id);
-    });
+    activeThemeId = s.active_mode === "theme" ? (s.active_id || "") : "";
+    const nextActiveSig = `${s.active_mode || ""}:${s.active_id || ""}`;
+    const labelEl = $("activeLabel");
+    if (labelEl && (labelEl.textContent === "Подключение…" || nextActiveSig !== lastActiveSig)) {
+      const wasInitial = labelEl.textContent === "Подключение…";
+      lastActiveSig = nextActiveSig;
+      if (wasInitial || ["theme", "theme_mix", "playlist", "weather", "clock"].includes(s.active_mode)) {
+        labelEl.textContent = describeActiveState(s);
+      }
+    }
+    if (Array.isArray(s.favorite_themes)) {
+      const nextSig = [...new Set(s.favorite_themes)].sort().join(",");
+      if (nextSig !== favoriteSig) {
+        favoriteSig = nextSig;
+        favoriteThemes = new Set(s.favorite_themes);
+        if (currentCat === "fav") {
+          renderThemesGrid();
+        } else {
+          syncThemeFavoriteButtons();
+        }
+      }
+    }
+    syncThemeActiveCards();
   } catch (e) {
     $("connPill").className = "pill pill-err";
     $("connText").textContent = "Сервер недоступен";
@@ -261,10 +427,32 @@ function wireEvents() {
     toast("Микс всех живых тем запущен!");
     refreshStatus();
   };
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
+  const themeSearch = $("themeSearch");
+  if (themeSearch) {
+    themeSearch.oninput = () => {
+      themeQuery = themeSearch.value;
+      renderThemesGrid();
+    };
+  }
+  const randomBtn = $("randomThemeBtn");
+  if (randomBtn) {
+    randomBtn.onclick = () => {
+      if (!themesCache.length) return toast("Темы ещё не загружены");
+      const pool = themesCache.length > 1
+        ? themesCache.filter((t) => t.id !== activeThemeId)
+        : themesCache;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      if (pick) applyTheme(pick);
+    };
+  }
+  document.querySelectorAll("#themeTabs .tab-btn").forEach((btn) => {
     btn.onclick = () => {
       currentCat = btn.dataset.cat;
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll("#themeTabs .tab-btn").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
       renderThemesGrid();
     };
   });
@@ -507,10 +695,295 @@ function initHardware() {
   if ($("gameExitBtn")) $("gameExitBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "game", id: 0 }) }).then(() => toast("Выход из игры"));
 }
 
+const DISCOVER_LIMIT = 18;
+let discoverCat = "all";
+let discoverQuery = "";
+let discoverTotal = 0;
+let discoverLoaded = 0;
+let discoverOffline = false;
+let discoverReqId = 0;
+let discoverDebounce = null;
+
+function safePreviewUrl(url) {
+  const raw = String(url || "").trim();
+  if (/^https?:\/\//i.test(raw) || raw.startsWith("/")) return raw;
+  return "";
+}
+
+function formatDiscoverSource(src) {
+  const s = String(src || "").toLowerCase();
+  if (s.includes("noto")) return { label: "Noto", isPixel: false };
+  if (s.includes("pixel") || s.includes("moon") || s.includes("github") || s.includes("curated")) {
+    return { label: "Pixel", isPixel: true };
+  }
+  return { label: src ? String(src).slice(0, 12) : "GIF", isPixel: false };
+}
+
+function renderDiscoverStatus(text, isOffline = false) {
+  const el = $("discoverStatus");
+  if (!el) return;
+  el.replaceChildren();
+  const span = document.createElement("span");
+  span.textContent = text;
+  el.appendChild(span);
+  if (isOffline) {
+    const badge = document.createElement("span");
+    badge.className = "offline-badge";
+    badge.textContent = "офлайн-каталог";
+    el.appendChild(badge);
+  }
+}
+
+async function installDiscoverItem(item, play, btn, siblingBtn) {
+  const origText = btn.textContent;
+  btn.disabled = true;
+  if (siblingBtn) siblingBtn.disabled = true;
+  btn.textContent = "…";
+  try {
+    const res = await api("/api/discover/install", {
+      method: "POST",
+      body: JSON.stringify({
+        url: item.url,
+        title: item.title || "GIF",
+        source_key: item.id || "",
+        play: Boolean(play),
+      }),
+    });
+    const savedName = res.item?.name || item.title || "GIF";
+    if (play) {
+      $("activeLabel").textContent = `✨ ${savedName}`;
+      toast(res.sent === false ? `Сохранено: ${savedName} (колонка не в сети)` : `Показываю: ${savedName}`);
+    } else {
+      toast(`Сохранено в «Свои GIF»: ${savedName}`);
+    }
+    await loadMedia();
+    await refreshStatus();
+  } catch (e) {
+    toast(e.message || "Не удалось загрузить GIF");
+  } finally {
+    btn.textContent = origText;
+    btn.disabled = false;
+    if (siblingBtn) siblingBtn.disabled = false;
+  }
+}
+function setDiscoverSecondaryBtn(btn, item, playBtn) {
+  const savedId = savedDiscoverMap.get(String(item.id || ""));
+  const label = item.title || "GIF";
+  if (savedId) {
+    btn.className = "btn btn-danger discover-save";
+    btn.textContent = "🗑";
+    btn.title = "Удалить из «Свои GIF»";
+    btn.setAttribute("aria-label", `Удалить ${label} из Свои GIF`);
+    btn.onclick = () => deleteDiscoverItem(savedId, item, btn, playBtn);
+  } else {
+    btn.className = "btn btn-soft discover-save";
+    btn.textContent = "💾";
+    btn.title = "Сохранить в «Свои GIF»";
+    btn.setAttribute("aria-label", `Сохранить ${label} в Свои GIF`);
+    btn.onclick = () => installDiscoverItem(item, false, btn, playBtn);
+  }
+}
+
+function syncDiscoverSavedButtons() {
+  document.querySelectorAll("#discoverGrid .discover-card").forEach((card) => {
+    const srcKey = card.dataset.sourceKey || "";
+    const saveBtn = card.querySelector(".discover-save");
+    const playBtn = card.querySelector(".discover-play");
+    if (!srcKey || !saveBtn || !card._discoverItem) return;
+    setDiscoverSecondaryBtn(saveBtn, card._discoverItem, playBtn);
+  });
+}
+
+async function deleteDiscoverItem(mediaId, item, btn, siblingBtn) {
+  const origText = btn.textContent;
+  btn.disabled = true;
+  if (siblingBtn) siblingBtn.disabled = true;
+  btn.textContent = "…";
+  try {
+    await api(`/api/media/${encodeURIComponent(mediaId)}`, { method: "DELETE" });
+    toast(`Удалено из «Свои GIF»: ${item.title || "GIF"}`);
+    await loadMedia();
+    await refreshStatus();
+  } catch (e) {
+    toast(e.message || "Не удалось удалить GIF");
+    btn.textContent = origText;
+  } finally {
+    btn.disabled = false;
+    if (siblingBtn) siblingBtn.disabled = false;
+  }
+}
+
+function createDiscoverCard(item) {
+  const card = document.createElement("article");
+  card.className = "discover-card";
+  card.dataset.sourceKey = String(item.id || "");
+  card._discoverItem = item;
+
+  const preview = document.createElement("div");
+  preview.className = "discover-preview";
+  const url = safePreviewUrl(item.url);
+  const showFallback = () => {
+    if (preview.querySelector(".discover-fallback")) return;
+    const fb = document.createElement("span");
+    fb.className = "discover-fallback";
+    fb.setAttribute("aria-hidden", "true");
+    fb.textContent = "✨";
+    preview.appendChild(fb);
+  };
+  if (url) {
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.width = 72;
+    img.height = 72;
+    img.referrerPolicy = "no-referrer";
+    img.alt = item.title ? String(item.title) : "GIF";
+    img.onerror = () => {
+      img.hidden = true;
+      showFallback();
+    };
+    img.src = url;
+    preview.appendChild(img);
+  } else {
+    showFallback();
+  }
+
+  const title = document.createElement("div");
+  title.className = "discover-title";
+  title.textContent = item.title || "GIF";
+
+  const meta = document.createElement("div");
+  meta.className = "discover-meta";
+  const srcInfo = formatDiscoverSource(item.source);
+  const badge = document.createElement("span");
+  badge.className = srcInfo.isPixel ? "discover-source is-pixel" : "discover-source";
+  badge.textContent = srcInfo.label;
+  meta.appendChild(badge);
+
+  const actions = document.createElement("div");
+  actions.className = "discover-actions";
+
+  const playBtn = document.createElement("button");
+  playBtn.type = "button";
+  playBtn.className = "btn btn-accent discover-play";
+  playBtn.textContent = "▶ Показать";
+  playBtn.setAttribute("aria-label", `Показать ${item.title || "GIF"} на колонке`);
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  setDiscoverSecondaryBtn(saveBtn, item, playBtn);
+
+  playBtn.onclick = () => installDiscoverItem(item, true, playBtn, saveBtn);
+
+  actions.append(playBtn, saveBtn);
+  card.append(preview, title, meta, actions);
+  return card;
+}
+
+async function loadDiscover({ append = false } = {}) {
+  const grid = $("discoverGrid");
+  const moreBtn = $("discoverMoreBtn");
+  if (!grid) return;
+  const reqId = ++discoverReqId;
+  const offset = append ? discoverLoaded : 0;
+  if (moreBtn) {
+    moreBtn.disabled = true;
+    if (!append) moreBtn.hidden = true;
+  }
+  renderDiscoverStatus(append ? "Подгружаю ещё…" : "Загрузка каталога…", false);
+  const params = new URLSearchParams({
+    q: discoverQuery.trim(),
+    cat: discoverCat,
+    offset: String(offset),
+    limit: String(DISCOVER_LIMIT),
+  });
+  try {
+    const data = await api(`/api/discover?${params.toString()}`);
+    if (reqId !== discoverReqId) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    discoverTotal = Number(data.total || 0);
+    discoverOffline = Boolean(data.offline);
+    if (!append) {
+      grid.replaceChildren();
+      discoverLoaded = 0;
+    }
+    const baseOffset = typeof data.offset === "number" ? data.offset : offset;
+    for (const item of items) grid.appendChild(createDiscoverCard(item));
+    discoverLoaded = baseOffset + items.length;
+    if (discoverLoaded === 0) {
+      const empty = document.createElement("div");
+      empty.className = "discover-empty";
+      empty.textContent = "Ничего не найдено — попробуйте другое слово или категорию";
+      grid.appendChild(empty);
+      renderDiscoverStatus("Найдено: 0", discoverOffline);
+    } else {
+      renderDiscoverStatus(`Найдено: ${discoverTotal} · показано ${discoverLoaded}`, discoverOffline);
+    }
+    if (moreBtn) {
+      moreBtn.hidden = discoverLoaded >= discoverTotal;
+      moreBtn.disabled = false;
+    }
+  } catch (e) {
+    if (reqId !== discoverReqId) return;
+    if (!append) {
+      grid.replaceChildren();
+      const empty = document.createElement("div");
+      empty.className = "discover-empty";
+      empty.textContent = "Каталог временно недоступен — можно вставить https:// ссылку ниже";
+      grid.appendChild(empty);
+    }
+    renderDiscoverStatus(`Ошибка: ${e.message || "нет связи"}`, false);
+    if (moreBtn) {
+      moreBtn.disabled = false;
+      moreBtn.hidden = discoverLoaded >= discoverTotal;
+    }
+  }
+}
+
+function initDiscover() {
+  const input = $("discoverSearch");
+  const btn = $("discoverBtn");
+  const moreBtn = $("discoverMoreBtn");
+  const runSearch = () => {
+    clearTimeout(discoverDebounce);
+    discoverQuery = input ? input.value : "";
+    loadDiscover({ append: false });
+  };
+  if (input) {
+    input.oninput = () => {
+      clearTimeout(discoverDebounce);
+      discoverDebounce = setTimeout(() => {
+        discoverQuery = input.value;
+        loadDiscover({ append: false });
+      }, 300);
+    };
+    input.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runSearch();
+      }
+    };
+  }
+  if (btn) btn.onclick = runSearch;
+  if (moreBtn) moreBtn.onclick = () => loadDiscover({ append: true });
+  document.querySelectorAll("#discoverCats .tab-btn").forEach((chip) => {
+    chip.onclick = () => {
+      discoverCat = chip.dataset.dcat || "all";
+      document.querySelectorAll("#discoverCats .tab-btn").forEach((b) => {
+        const active = b === chip;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      loadDiscover({ append: false });
+    };
+  });
+}
+
 (async () => {
   wireEvents();
   initPainter();
   initHardware();
+  initDiscover();
   $("checkUpdateBtn").onclick = () => checkUpdates(true);
   $("applyUpdateBtn").onclick = applyUpdate;
   $("copyDiagBtn").onclick = () => fetchDiagnostics(false);
@@ -529,6 +1002,7 @@ function initHardware() {
   await loadThemes();
   await loadMedia();
   await refreshStatus();
+  loadDiscover({ append: false });
   checkUpdates(false);
   setInterval(refreshStatus, 3000);
 })();

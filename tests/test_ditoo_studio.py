@@ -69,7 +69,7 @@ def test_frame_encoding_solid_and_many_colors():
 
 
 def test_themes_and_clock_dimensions():
-    assert len(themes.THEMES) == 60
+    assert len(themes.THEMES) >= 80
     for tid, (_, _, fn) in themes.THEMES.items():
         frames = fn()
         assert frames, f"Theme {tid} returned no frames"
@@ -299,16 +299,17 @@ def test_updater_bundled_pip_timeout_and_rollback_sequence(tmp_path: Path, monke
     assert seen_cmds and "--break-system-packages" in seen_cmds[0]
 
     # 2. rollback_previous restores previous_release_sequence while keeping max_seen_sequence
+    # Use a version newer than bundled VERSION so load_active() does not auto-promote bundled root.
     st_root = tmp_path / "state_root"
     (st_root / "state").mkdir(parents=True)
-    (st_root / "versions" / "1.4.1").mkdir(parents=True)
-    (st_root / "versions" / "1.4.1" / "server.py").write_text("# new\n", encoding="utf-8")
-    (st_root / "versions" / "1.4.0").mkdir(parents=True)
-    (st_root / "versions" / "1.4.0" / "server.py").write_text("# old\n", encoding="utf-8")
+    (st_root / "versions" / "9.9.1").mkdir(parents=True)
+    (st_root / "versions" / "9.9.1" / "server.py").write_text("# new\n", encoding="utf-8")
+    (st_root / "versions" / "9.9.0").mkdir(parents=True)
+    (st_root / "versions" / "9.9.0" / "server.py").write_text("# old\n", encoding="utf-8")
     (st_root / "state" / "active.json").write_text(
         json.dumps({
-            "version": "1.4.1",
-            "previous_version": "1.4.0",
+            "version": "9.9.1",
+            "previous_version": "9.9.0",
             "previous_use_root": False,
             "previous_release_sequence": 5,
             "release_sequence": 10,
@@ -320,14 +321,14 @@ def test_updater_bundled_pip_timeout_and_rollback_sequence(tmp_path: Path, monke
     rb_ok, _ = _upd.rollback_previous(st_root)
     assert rb_ok is True
     after = json.loads((st_root / "state" / "active.json").read_text(encoding="utf-8"))
-    assert after["version"] == "1.4.0"
+    assert after["version"] == "9.9.0"
     assert after["release_sequence"] == 5
     assert after["max_seen_sequence"] == 10
 
 
 def test_per_ticket_migration_and_isolation(tmp_path: Path):
     import json
-    tools_dir = STUDIO_DIR.parent.parent / "tools"
+    tools_dir = STUDIO_DIR / "tools"
     if str(tools_dir) not in sys.path:
         sys.path.insert(0, str(tools_dir))
     import ditoo_bugs
@@ -499,3 +500,541 @@ def test_p1_lazy_server_import_does_not_create_data_dir(tmp_path: Path):
     assert proc.returncode == 0, proc.stderr
     assert not target_dir.exists()
     assert not (target_dir / "library.json").exists()
+
+
+def test_max_anim_chunk_and_shared_palette_quantization():
+    assert protocol.MAX_ANIM_CHUNK == 180
+    # Build two gradient frames with > 200 unique colors each
+    f1 = bytearray()
+    f2 = bytearray()
+    for i in range(256):
+        f1.extend((i, (i * 2) & 255, (255 - i)))
+        f2.extend(((255 - i), (i * 5) & 255, i))
+    anim = protocol.encode_animation_frames([(bytes(f1), 120), (bytes(f2), 140)])
+    cmds = protocol.build_animation_commands(anim)
+    assert cmds and all(op == protocol.OP_ANIMATION for op, _ in cmds)
+    assert all(len(payload) <= 187 for _, payload in cmds)
+
+    # Walk concatenated 0xAA frames and verify exact lengths + shared <=48 palette
+    off = 0
+    seen_frames = 0
+    union_colors: set[tuple[int, int, int]] = set()
+    while off < len(anim):
+        assert anim[off] == 0xAA
+        length, _time_ms, _reuse, count = struct.unpack_from("<HHBB", anim, off + 1)
+        assert count <= 48
+        assert off + length <= len(anim)
+        pal_start = off + 7
+        for c in range(count):
+            p = pal_start + c * 3
+            union_colors.add((anim[p], anim[p + 1], anim[p + 2]))
+        off += length
+        seen_frames += 1
+    assert seen_frames == 2
+    assert len(union_colors) <= 48
+
+
+def test_send_animation_retry_abort_and_chunk_pacing(monkeypatch):
+    import asyncio
+    import ble_manager
+
+    class _FakeClient:
+        is_connected = True
+
+        def __init__(self):
+            self.writes: list[bytes] = []
+
+        async def write_gatt_char(self, _uuid, chunk, response=False):
+            self.writes.append(bytes(chunk))
+
+    async def _run():
+        # 1. Multi-chunk _send_locked paces consecutive chunks by 0.015s
+        mgr = ble_manager.DitooBleManager()
+        mgr._client = _FakeClient()
+        mgr.status.state = "connected"
+        mgr._chunk_size = 20
+        sleeps: list[float] = []
+
+        async def _fake_sleep(dt: float):
+            sleeps.append(dt)
+
+        monkeypatch.setattr(ble_manager.asyncio, "sleep", _fake_sleep)
+        mgr._ack_ok = True
+        orig_wait = ble_manager.asyncio.wait_for
+
+        async def _instant_ack(coro, timeout=None):
+            if hasattr(coro, "close"):
+                coro.close()
+            mgr._ack_ok = True
+            return True
+
+        monkeypatch.setattr(ble_manager.asyncio, "wait_for", _instant_ack)
+        assert await mgr._send_locked(protocol.OP_ANIMATION, b"\x01" * 45) is True
+        assert len(mgr._client.writes) >= 3
+        assert sleeps == [0.015] * (len(mgr._client.writes) - 1)
+        monkeypatch.setattr(ble_manager.asyncio, "wait_for", orig_wait)
+
+        # 2. send_animation retries failed 0x8B packet once with incremented seq, then aborts
+        mgr2 = ble_manager.DitooBleManager()
+        mgr2._client = _FakeClient()
+        mgr2.status.state = "connected"
+        calls: list[tuple[int, bytes, int, float]] = []
+
+        async def _fail_data(op: int, payload: bytes, timeout: float = 4.0) -> bool:
+            seq = mgr2._seq
+            mgr2._seq = protocol.next_seq(seq)
+            calls.append((op, payload, seq, timeout))
+            if op == protocol.OP_ANIMATION and payload[:1] == b"\x00":
+                return True
+            if op == protocol.OP_ANIMATION and payload == b"\x02":
+                return True
+            return False
+
+        monkeypatch.setattr(mgr2, "_send_locked", _fail_data)
+        anim = protocol.encode_frame_rgb(bytes([10, 20, 30]) * 256, 100)
+        ok = await mgr2.send_animation(anim, inter_packet_delay=0.04)
+        assert ok is False
+        assert mgr2._last_anim_ok is False
+        # Expect: header (0), chunk (1) try 1, chunk (1) retry, abort (2)
+        assert len(calls) == 4
+        assert calls[1][0] == protocol.OP_ANIMATION and calls[1][1][:1] == b"\x01"
+        assert calls[2][0] == protocol.OP_ANIMATION and calls[2][1][:1] == b"\x01"
+        assert calls[2][2] == protocol.next_seq(calls[1][2])
+        assert calls[3][0] == protocol.OP_ANIMATION and calls[3][1] == b"\x02" and calls[3][3] == 1.0
+
+    asyncio.run(_run())
+
+
+def test_restore_circuit_breaker_and_reset(tmp_path: Path, monkeypatch):
+    import asyncio
+
+    class _FakeClient:
+        is_connected = True
+
+    ctrl = StudioController(data_dir=tmp_path, enable_ble=False)
+    ctrl.ble._client = _FakeClient()
+    ctrl.ble.status.state = "connected"
+    ctrl.settings.active_mode = "theme_mix"
+    ctrl.settings.playlist_interval_sec = 10
+
+    async def _noop_cmd(*_a, **_kw):
+        return True
+
+    async def _noop_weather(force: bool = False):
+        return ctrl.weather
+
+    advances = 0
+
+    async def _fail_mix(force: bool = False):
+        nonlocal advances
+        advances += 1
+        return False
+
+    monkeypatch.setattr(ctrl.ble, "send_command", _noop_cmd)
+    monkeypatch.setattr(ctrl, "refresh_weather", _noop_weather)
+    monkeypatch.setattr(ctrl, "_advance_theme_mix", _fail_mix)
+
+    asyncio.run(ctrl.restore_state())
+    assert ctrl._restore_fail_count == 1
+    assert ctrl._mix_paused is True
+    assert advances == 1
+
+    asyncio.run(ctrl.restore_state())
+    assert ctrl._restore_fail_count == 2
+    assert ctrl._mix_paused is True
+    assert advances == 2
+
+    # 3rd reconnect must skip auto-upload completely
+    asyncio.run(ctrl.restore_state())
+    assert advances == 2
+
+    # Successful user action resets breaker
+    async def _ok_push(_frames):
+        return True
+
+    monkeypatch.setattr(ctrl, "_push_frames", _ok_push)
+    assert asyncio.run(ctrl.apply_theme("cat")) is True
+    assert ctrl._restore_fail_count == 0
+    assert ctrl._mix_paused is False
+
+
+def test_media_import_sampling_union_bbox_budget_and_dedupe(tmp_path: Path, monkeypatch):
+    import media_import
+
+    # 1. 60-frame GIF sampled evenly to 20 frames (not truncated to first 20)
+    seq = [Image.new("RGB", (16, 16), (i * 4, 20, 200 - i * 3)) for i in range(60)]
+    buf60 = BytesIO()
+    seq[0].save(buf60, format="GIF", save_all=True, append_images=seq[1:], duration=60, loop=0)
+    sampled = convert_upload_to_frames(buf60.getvalue(), "ramp60.gif")
+    assert len(sampled) == 20
+    # Last sampled frame must come from near the end of the 60-frame ramp (high R), not frame 19
+    last_r = sampled[-1][0][0]
+    first_r = sampled[0][0][0]
+    assert first_r < 20 and last_r > 200
+
+    # 2. Union alpha bounding box across two frames with opposite corners
+    f1 = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+    f1.paste((255, 60, 120, 255), (20, 20, 40, 40))
+    f2 = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+    f2.paste((60, 255, 120, 255), (80, 80, 100, 100))
+    sbuf = BytesIO()
+    f1.save(sbuf, format="GIF", save_all=True, append_images=[f2], duration=120, loop=0, transparency=0, disposal=2)
+    sframes = convert_upload_to_frames(sbuf.getvalue(), "sticker.gif")
+    assert len(sframes) == 2
+    assert any(b > 100 for b in sframes[0][0])
+    assert any(b > 100 for b in sframes[1][0])
+
+    # 3. Empty all-transparent PNG guarded (no crash, 768 bytes)
+    empty = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    ebuf = BytesIO()
+    empty.save(ebuf, format="PNG")
+    eframes = convert_upload_to_frames(ebuf.getvalue(), "empty.png")
+    assert len(eframes) == 1 and len(eframes[0][0]) == 768
+
+    # 4. BLE budget auto-reduction + oversize rejection
+    import random
+    rng = random.Random(42)
+    noisy = [
+        Image.frombytes("RGB", (32, 32), bytes(rng.randrange(256) for _ in range(32 * 32 * 3)))
+        for _ in range(20)
+    ]
+    nbuf = BytesIO()
+    noisy[0].save(nbuf, format="GIF", save_all=True, append_images=noisy[1:], duration=80, loop=0)
+    lib = MediaLibrary(tmp_path)
+    nentry = lib.add(nbuf.getvalue(), "noisy.gif")
+    anim = lib.get_anim_bytes(nentry["id"])
+    assert anim is not None and len(anim) <= media_import.MAX_BLE_ANIM_BYTES
+    assert nentry["frame_count"] <= 20
+
+    monkeypatch.setattr(media_import, "MAX_BLE_ANIM_BYTES", 100)
+    try:
+        lib.add(nbuf.getvalue(), "too_big.gif")
+        assert False, "Expected ValueError for oversized BLE animation"
+    except ValueError as exc:
+        assert "Слишком большая" in str(exc)
+
+    # 5. source_key idempotent dedupe
+    monkeypatch.setattr(media_import, "MAX_BLE_ANIM_BYTES", 14_000)
+    one = lib.add(ebuf.getvalue(), "e1.png", source_key="noto:1f600")
+    two = lib.add(ebuf.getvalue(), "e2.png", source_key="noto:1f600")
+    assert one["id"] == two["id"]
+    assert one["source_key"] == "noto:1f600"
+    (lib.items_dir / f"{one['id']}.d16").unlink()
+    three = lib.add(ebuf.getvalue(), "e3.png", source_key="noto:1f600")
+    assert three["id"] != one["id"]
+
+
+def test_discover_search_cache_recovery_and_offline(tmp_path: Path, monkeypatch):
+    import json
+    import os
+    import time
+    import discover
+
+    sample_payload = {
+        "icons": [
+            {"codepoint": "1f431", "tags": [":cat:"], "categories": ["Animals and nature"]},
+            {"codepoint": "2764_fe0f", "tags": [":red-heart:", ":love:"], "categories": ["Smileys and emotions"]},
+            {"codepoint": "1f43b", "tags": [":bear:"], "categories": ["Animals and nature"]},
+            {"codepoint": "1f355", "tags": [":pizza:"], "categories": ["Food and drink"]},
+            {"codepoint": "BAD/../CP", "tags": [":evil:"], "categories": ["Symbols"]},
+        ]
+    }
+    monkeypatch.setattr(discover, "_fetch_upstream_noto", lambda: sample_payload)
+
+    # Corrupt JSON cache -> refetches & repairs
+    cache_path = tmp_path / "noto_catalog.json"
+    cache_path.write_text("{corrupt", encoding="utf-8")
+    res = discover.search_catalog(tmp_path, q="котики")
+    assert res["offline"] is False
+    assert any(it["id"] == "noto:1f431" for it in res["items"])
+    assert not any("evil" in it["id"] for it in res["items"])
+
+    # Russian stem searches & no false prefix-substring bleed ("медведь" must not match pizza/food)
+    assert any(it["id"] == "noto:2764_fe0f" for it in discover.search_catalog(tmp_path, q="любовь")["items"])
+    assert any(it["id"] == "pixel:moon" for it in discover.search_catalog(tmp_path, q="сейлор")["items"])
+    bear_items = discover.search_catalog(tmp_path, q="медведь")["items"]
+    assert any(it["id"] == "noto:1f43b" for it in bear_items)
+    assert not any(it["id"] == "noto:1f355" for it in bear_items)
+
+    # Category filter & pagination clamping
+    food = discover.search_catalog(tmp_path, cat="food", limit=999, offset=-5)
+    assert food["limit"] == 48 and food["offset"] == 0
+    assert [it["id"] for it in food["items"]] == ["noto:1f355"]
+
+    # Schema mismatch triggers refetch
+    cache_path.write_text(json.dumps({"wrong": []}), encoding="utf-8")
+    assert discover.search_catalog(tmp_path, q="котики")["offline"] is False
+
+    # Offline with stale cache serves cached items with offline=True
+    old_ts = time.time() - 90_000
+    os.utime(cache_path, (old_ts, old_ts))
+
+    def _offline():
+        raise OSError("network down")
+
+    monkeypatch.setattr(discover, "_fetch_upstream_noto", _offline)
+    stale = discover.search_catalog(tmp_path, q="котики")
+    assert stale["offline"] is True
+    assert any(it["id"] == "noto:1f431" for it in stale["items"])
+
+    # Offline with no cache still returns curated Sailor Moon items
+    empty_dir = tmp_path / "nocache"
+    fb = discover.search_catalog(empty_dir, q="сейлор")
+    assert fb["offline"] is True
+    assert any(it["id"] == "pixel:moon" for it in fb["items"])
+
+
+def test_discover_install_and_favorite_routes(tmp_path: Path, monkeypatch):
+    import json
+    import discover
+    import server
+    from weather_text import load_settings
+
+    # Sanitizer check on favorite_themes
+    sfile = tmp_path / "san_settings.json"
+    sfile.write_text(json.dumps({"favorite_themes": ["cat", "cat", "", 123, "  sakura  "]}), encoding="utf-8")
+    assert load_settings(sfile).favorite_themes == ["cat", "sakura"]
+
+    # Exact-host allowlist rejects suffix/prefix spoofing
+    try:
+        server._resolve_public_ip("https://evil-fonts.gstatic.com/a.gif", allowed_hosts=server.ALLOWED_DISCOVER_HOSTS)
+        assert False, "Expected ValueError for evil-fonts.gstatic.com"
+    except ValueError:
+        pass
+
+    sample_payload = {
+        "icons": [{"codepoint": "1f431", "tags": [":cat:"], "categories": ["Animals and nature"]}]
+    }
+    monkeypatch.setattr(discover, "_fetch_upstream_noto", lambda: sample_payload)
+
+    gif_img = Image.new("RGB", (16, 16), (255, 100, 180))
+    gbuf = BytesIO()
+    gif_img.save(gbuf, format="GIF")
+    valid_gif = gbuf.getvalue()
+
+    ctrl = StudioController(data_dir=tmp_path, enable_ble=False)
+    app = create_app(ctrl)
+    with TestClient(app) as client:
+        csrf = client.get("/").text.split('name="ditoo-csrf" content="')[1].split('"')[0]
+        hdr = {"X-Ditoo-Token": csrf}
+
+        # GET /api/discover
+        dr = client.get("/api/discover?q=котики")
+        assert dr.status_code == 200
+        assert any(it["id"] == "noto:1f431" for it in dr.json()["items"])
+
+        # POST /api/discover/install CSRF & host allowlist checks
+        assert client.post("/api/discover/install", json={"url": "https://fonts.gstatic.com/a.gif"}).status_code == 403
+        assert client.post(
+            "/api/discover/install",
+            json={"url": "https://evil-fonts.gstatic.com/a.gif"},
+            headers=hdr,
+        ).status_code == 400
+        assert client.post(
+            "/api/discover/install",
+            json={"url": "https://example.com/a.gif"},
+            headers=hdr,
+        ).status_code == 400
+
+        # Reject HTML/junk magic bytes
+        monkeypatch.setattr(server, "_fetch_public_media", lambda url, max_bytes=8*1024*1024, allowed_hosts=None: (b"<html>nope</html>", "bad.gif"))
+        assert client.post(
+            "/api/discover/install",
+            json={"url": "https://fonts.gstatic.com/s/e/notoemoji/latest/1f431/512.gif", "title": "Cat"},
+            headers=hdr,
+        ).status_code == 400
+
+        # Valid install + idempotent repeat via source_key
+        monkeypatch.setattr(server, "_fetch_public_media", lambda url, max_bytes=8*1024*1024, allowed_hosts=None: (valid_gif, "512.gif"))
+        ok1 = client.post(
+            "/api/discover/install",
+            json={"url": "https://fonts.gstatic.com/s/e/notoemoji/latest/1f431/512.gif", "title": "Cat", "source_key": "noto:1f431", "play": False},
+            headers=hdr,
+        )
+        ok2 = client.post(
+            "/api/discover/install",
+            json={"url": "https://fonts.gstatic.com/s/e/notoemoji/latest/1f431/512.gif", "title": "Cat", "source_key": "noto:1f431", "play": False},
+            headers=hdr,
+        )
+        assert ok1.status_code == 200 and ok2.status_code == 200
+        assert ok1.json()["ok"] is True and ok1.json()["item"]["id"] == ok2.json()["item"]["id"]
+
+        # POST /api/themes/favorite CSRF, unknown ID, toggle & persist
+        assert client.post("/api/themes/favorite", json={"id": "cat"}).status_code == 403
+        assert client.post("/api/themes/favorite", json={"id": "does_not_exist"}, headers=hdr).status_code == 400
+        f1 = client.post("/api/themes/favorite", json={"id": "cat"}, headers=hdr)
+        assert f1.status_code == 200 and "cat" in f1.json()["favorites"]
+        assert "cat" in client.get("/api/status").json()["settings"]["favorite_themes"]
+        f2 = client.post("/api/themes/favorite", json={"id": "cat"}, headers=hdr)
+        assert f2.status_code == 200 and "cat" not in f2.json()["favorites"]
+        assert load_settings(tmp_path / "settings.json").favorite_themes == []
+
+
+def test_superseded_animation_restore_and_nack_logging(tmp_path: Path, monkeypatch, caplog):
+    import asyncio
+    import logging
+    import ble_manager
+
+    class _FakeClient:
+        is_connected = True
+
+        async def write_gatt_char(self, _uuid, _chunk, response=False):
+            return None
+
+    # (a) Explicit NACK logs warning with opcode & seq
+    async def _run_nack():
+        mgr = ble_manager.DitooBleManager()
+        mgr._client = _FakeClient()
+        mgr.status.state = "connected"
+        mgr._chunk_size = 20
+
+        async def _fake_wait_for(coro, timeout=None):
+            if hasattr(coro, "close"):
+                coro.close()
+            mgr._ack_ok = False
+            return True
+
+        monkeypatch.setattr(ble_manager.asyncio, "wait_for", _fake_wait_for)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="ditoo.ble"):
+            ok = await mgr._send_locked(protocol.OP_ANIMATION, b"\x00\x01")
+        assert ok is False
+        assert any("NACK op=0x8b seq=0x0101" in r.message for r in caplog.records)
+
+    asyncio.run(_run_nack())
+
+    # (b) Superseded send_animation sets _last_anim_superseded = True (entry, loop, retry)
+    async def _run_superseded():
+        anim = protocol.encode_frame_rgb(bytes([10, 20, 30]) * 256, 100)
+
+        # Entry check after acquiring _write_lock
+        mgr1 = ble_manager.DitooBleManager()
+        mgr1._client = _FakeClient()
+        mgr1.status.state = "connected"
+        await mgr1._write_lock.acquire()
+        t1 = asyncio.create_task(mgr1.send_animation(anim, inter_packet_delay=0.0))
+        await asyncio.sleep(0)
+        mgr1._upload_gen += 1
+        mgr1._write_lock.release()
+        assert await t1 is False
+        assert mgr1._last_anim_superseded is True
+
+        # Loop check
+        mgr2 = ble_manager.DitooBleManager()
+        mgr2._client = _FakeClient()
+        mgr2.status.state = "connected"
+
+        async def _bump_on_first(op, payload, timeout=4.0):
+            mgr2._upload_gen += 1
+            return True
+
+        monkeypatch.setattr(mgr2, "_send_locked", _bump_on_first)
+        assert await mgr2.send_animation(anim, inter_packet_delay=0.0) is False
+        assert mgr2._last_anim_superseded is True
+
+        # Retry check after sleep
+        mgr3 = ble_manager.DitooBleManager()
+        mgr3._client = _FakeClient()
+        mgr3.status.state = "connected"
+
+        async def _fail_data(op, payload, timeout=4.0):
+            return op == protocol.OP_ANIMATION and payload[:1] == b"\x00"
+
+        async def _bump_on_sleep(_dt):
+            mgr3._upload_gen += 1
+
+        monkeypatch.setattr(mgr3, "_send_locked", _fail_data)
+        with monkeypatch.context() as mp:
+            mp.setattr(ble_manager.asyncio, "sleep", _bump_on_sleep)
+            assert await mgr3.send_animation(anim, inter_packet_delay=0.01) is False
+        assert mgr3._last_anim_superseded is True
+
+        # Disconnected at entry resets flag to False
+        mgr3._client = None
+        assert await mgr3.send_animation(anim, inter_packet_delay=0.0) is False
+        assert mgr3._last_anim_superseded is False
+
+        # Supersession during an in-flight failed packet (retry check skipped because gen changed)
+        mgr4 = ble_manager.DitooBleManager()
+        mgr4._client = _FakeClient()
+        mgr4.status.state = "connected"
+
+        async def _bump_and_fail(op, payload, timeout=4.0):
+            mgr4._upload_gen += 1
+            return False
+
+        monkeypatch.setattr(mgr4, "_send_locked", _bump_and_fail)
+        assert await mgr4.send_animation(anim, inter_packet_delay=0.0) is False
+        assert mgr4._last_anim_superseded is True
+
+    asyncio.run(_run_superseded())
+
+    # (c) restore_state skips failure counting/pausing on superseded upload, still counts normal failures
+    ctrl = StudioController(data_dir=tmp_path, enable_ble=False)
+    ctrl.ble._client = _FakeClient()
+    ctrl.ble.status.state = "connected"
+    ctrl.settings.active_mode = "theme_mix"
+
+    async def _noop_cmd(*_a, **_kw):
+        return True
+
+    async def _noop_weather(force: bool = False):
+        return ctrl.weather
+
+    async def _fail_superseded(force: bool = False):
+        ctrl.ble._last_anim_superseded = True
+        return False
+
+    async def _fail_normal(force: bool = False):
+        ctrl.ble._last_anim_superseded = False
+        return False
+
+    monkeypatch.setattr(ctrl.ble, "send_command", _noop_cmd)
+    monkeypatch.setattr(ctrl, "refresh_weather", _noop_weather)
+    monkeypatch.setattr(ctrl, "_advance_theme_mix", _fail_superseded)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="ditoo.server"):
+        asyncio.run(ctrl.restore_state())
+    assert ctrl._restore_fail_count == 0
+    assert ctrl._mix_paused is False
+    assert any("superseded" in r.message for r in caplog.records)
+    assert not any("Restore failed" in r.message for r in caplog.records)
+
+    monkeypatch.setattr(ctrl, "_advance_theme_mix", _fail_normal)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ditoo.server"):
+        asyncio.run(ctrl.restore_state())
+    assert ctrl._restore_fail_count == 1
+    assert ctrl._mix_paused is True
+    assert any("Restore failed" in r.message for r in caplog.records)
+
+
+def test_delete_active_media_resets_state(tmp_path: Path):
+    from io import BytesIO
+    from PIL import Image
+    from weather_text import save_settings
+
+    buf = BytesIO()
+    Image.new("RGB", (16, 16), (255, 0, 128)).save(buf, format="PNG")
+    ctrl = StudioController(data_dir=tmp_path, enable_ble=False)
+    item_a = ctrl.library.add(buf.getvalue(), "a.png")
+    item_b = ctrl.library.add(buf.getvalue(), "b.png")
+    ctrl.settings.active_mode = "media"
+    ctrl.settings.active_id = item_a["id"]
+    save_settings(ctrl.settings_path, ctrl.settings)
+
+    app = create_app(ctrl)
+    with TestClient(app) as client:
+        csrf = client.get("/").text.split('name="ditoo-csrf" content="')[1].split('"')[0]
+        hdr = {"X-Ditoo-Token": csrf}
+
+        # Deleting a non-active item leaves active state intact
+        assert client.delete(f"/api/media/{item_b['id']}", headers=hdr).status_code == 200
+        assert ctrl.settings.active_mode == "media"
+        assert ctrl.settings.active_id == item_a["id"]
+
+        # Deleting the active media item resets active state to keep
+        assert client.delete(f"/api/media/{item_a['id']}", headers=hdr).status_code == 200
+        assert ctrl.settings.active_mode == "keep"
+        assert ctrl.settings.active_id == ""

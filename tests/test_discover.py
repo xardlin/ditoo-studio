@@ -1,0 +1,145 @@
+"""Offline unit tests for Russian search expansion in apps/ditoo-studio/discover.py."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+STUDIO_DIR = Path(__file__).resolve().parent.parent
+if str(STUDIO_DIR) not in sys.path:
+    sys.path.insert(0, str(STUDIO_DIR))
+
+import discover  # noqa: E402
+
+SAMPLE_ICONS = [
+    {"codepoint": "1f43c", "tags": ["panda", "face"], "categories": ["Animals and Nature"]},
+    {"codepoint": "1f438", "tags": ["frog", "face"], "categories": ["Animals and Nature"]},
+    {"codepoint": "1f41d", "tags": ["honeybee", "bee"], "categories": ["Animals and Nature"]},
+    {"codepoint": "1f995", "tags": ["sauropod", "dinosaur"], "categories": ["Animals and Nature"]},
+    {"codepoint": "1f984", "tags": ["unicorn", "face"], "categories": ["Animals and Nature"]},
+    {"codepoint": "2615", "tags": ["hot beverage", "coffee", "cup"], "categories": ["Food and Drink"]},
+    {"codepoint": "1f355", "tags": ["pizza", "slice"], "categories": ["Food and Drink"]},
+    {"codepoint": "1f369", "tags": ["doughnut", "donut"], "categories": ["Food and Drink"]},
+    {"codepoint": "1f370", "tags": ["shortcake", "cake"], "categories": ["Food and Drink"]},
+    {"codepoint": "1f375", "tags": ["teacup", "tea"], "categories": ["Food and Drink"]},
+    {"codepoint": "1f47b", "tags": ["ghost"], "categories": ["Smileys and Emotions"]},
+    {"codepoint": "1f604", "tags": ["smile", "laugh"], "categories": ["Smileys and Emotions"]},
+    {"codepoint": "1f327", "tags": ["rain", "cloud"], "categories": ["Travel and Places"]},
+    {"codepoint": "1f308", "tags": ["rainbow"], "categories": ["Travel and Places"]},
+    {"codepoint": "1f525", "tags": ["fire", "flame"], "categories": ["Travel and Places"]},
+    {"codepoint": "1f484", "tags": ["lipstick", "makeup"], "categories": ["Objects"]},
+    {"codepoint": "1f380", "tags": ["ribbon", "bow"], "categories": ["Activities and Events"]},
+    {"codepoint": "1f48d", "tags": ["ring", "diamond"], "categories": ["Objects"]},
+    {"codepoint": "1f451", "tags": ["crown"], "categories": ["Objects"]},
+    {"codepoint": "1f47c", "tags": ["baby angel", "halo"], "categories": ["People"]},
+    {"codepoint": "1f480", "tags": ["skull"], "categories": ["Smileys and Emotions"]},
+    {"codepoint": "1f381", "tags": ["wrapped gift", "present"], "categories": ["Activities and Events"]},
+    {"codepoint": "1f3ae", "tags": ["video game", "controller"], "categories": ["Activities and Events"]},
+    {"codepoint": "1f431", "tags": ["cat", "kitty"], "categories": ["Animals and Nature"]},
+    {"codepoint": "1f497", "tags": ["pink", "heart"], "categories": ["Smileys and Emotions"]},
+    {"codepoint": "1f339", "tags": ["rose"], "categories": ["Animals and Nature"]},
+]
+
+
+@pytest.fixture()
+def catalog_dir(tmp_path: Path) -> Path:
+    cache = tmp_path / "noto_catalog.json"
+    cache.write_text(json.dumps({"icons": SAMPLE_ICONS}), encoding="utf-8")
+    return tmp_path
+
+
+def _ids(data_dir: Path, q: str) -> set[str]:
+    res = discover.search_catalog(data_dir, q=q, limit=48)
+    assert res["offline"] is False
+    return {item["id"] for item in res["items"]}
+
+
+def test_animal_and_food_queries_are_isolated(catalog_dir: Path):
+    panda = _ids(catalog_dir, "панда")
+    assert "noto:1f43c" in panda
+    assert panda.isdisjoint({"noto:1f438", "noto:1f41d", "noto:1f995"})
+
+    coffee = _ids(catalog_dir, "кофе")
+    assert "noto:2615" in coffee
+    assert coffee.isdisjoint({"noto:1f355", "noto:1f369", "noto:1f370"})
+
+    # No false prefix collision between "единорог" and broad food stem "ед".
+    unicorn = _ids(catalog_dir, "единорог")
+    assert unicorn == {"noto:1f984"}
+
+    broad_food = _ids(catalog_dir, "еда")
+    assert {"noto:2615", "noto:1f355", "noto:1f369", "noto:1f370", "noto:1f375"} <= broad_food
+    assert "noto:1f984" not in broad_food
+
+
+def test_sailor_bratz_ghost_and_rain_queries(catalog_dir: Path):
+    sailor = _ids(catalog_dir, "сейлор")
+    assert "pixel:moon" in sailor
+    assert "pixel:guardiansailors" in sailor
+
+    bratz = _ids(catalog_dir, "братц")
+    assert {"noto:1f484", "noto:1f451", "noto:1f380", "noto:1f48d"} <= bratz
+
+    ghost = _ids(catalog_dir, "призрак")
+    assert ghost == {"noto:1f47b"}
+
+    rain = _ids(catalog_dir, "дождь")
+    assert "noto:1f327" in rain
+    assert rain.isdisjoint({"noto:1f308", "noto:1f525"})
+
+
+def test_style_and_new_russian_queries(catalog_dir: Path):
+    assert _ids(catalog_dir, "помада") == {"noto:1f484"}
+    assert _ids(catalog_dir, "бант") == {"noto:1f380"}
+    assert _ids(catalog_dir, "кольцо") == {"noto:1f48d"}
+    assert _ids(catalog_dir, "ангел") == {"noto:1f47c"}
+    assert _ids(catalog_dir, "череп") == {"noto:1f480"}
+    assert _ids(catalog_dir, "подарок") == {"noto:1f381"}
+    assert _ids(catalog_dir, "игры") == {"noto:1f3ae"}
+    assert _ids(catalog_dir, "чай") == {"noto:1f375"}
+    assert _ids(catalog_dir, "торт") == {"noto:1f370"}
+    assert _ids(catalog_dir, "пончик") == {"noto:1f369"}
+    assert _ids(catalog_dir, "мороженое") == set()
+
+    for phrase in ("хеллоу китти", "хэллоу китти"):
+        kitty = _ids(catalog_dir, phrase)
+        assert {"noto:1f431", "noto:1f380", "noto:1f497"} <= kitty
+        assert "noto:1f355" not in kitty
+
+
+def test_animals_category_excludes_plants_and_weather(tmp_path: Path):
+    icons = [
+        {"codepoint": "1f43c", "tags": ["panda"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f438", "tags": ["frog"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1fab7", "tags": ["lotus"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1fabb", "tags": ["hyacinth"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f33f", "tags": ["herb"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f343", "tags": ["leaves"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1faa8", "tags": ["rock"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f6d8", "tags": ["debris", "landslide"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f30b", "tags": ["volcano"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f3de_fe0f", "tags": ["national park"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f30a", "tags": ["ocean"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f32c_fe0f", "tags": ["wind face"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f30d", "tags": ["globe showing europe africa"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f30c", "tags": ["milky way"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1f4a7", "tags": ["droplet"], "categories": ["Animals and Nature"]},
+        {"codepoint": "1fae7", "tags": ["bubbles"], "categories": ["Animals and Nature"]},
+    ]
+    (tmp_path / "noto_catalog.json").write_text(json.dumps({"icons": icons}), encoding="utf-8")
+
+    animals = discover.search_catalog(tmp_path, cat="animals", limit=48)
+    assert [it["title"] for it in animals["items"]] == ["Panda", "Frog"]
+
+    nature = discover.search_catalog(tmp_path, cat="nature", limit=48)
+    assert len(nature["items"]) == 14
+
+
+def test_no_network_used_when_cache_fresh(catalog_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    def _boom():
+        raise AssertionError("network must not be called")
+
+    monkeypatch.setattr(discover, "_fetch_upstream_noto", _boom)
+    assert "noto:1f339" in _ids(catalog_dir, "роза")

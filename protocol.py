@@ -21,7 +21,8 @@ FRAME_MAGIC = 0xAA
 MATRIX_SIZE = 16
 PIXEL_COUNT = MATRIX_SIZE * MATRIX_SIZE
 MAX_FRAME_COLORS = 255
-MAX_ANIM_CHUNK = 256
+DEFAULT_MAX_COLORS = 48
+MAX_ANIM_CHUNK = 180
 
 # Opcodes
 OP_SET_VOLUME = 0x08
@@ -153,9 +154,9 @@ def bits_per_pixel(color_count: int) -> int:
     return bpp
 
 
-def _limit_palette(rgb: bytearray, palette: list[RgbColor]) -> list[RgbColor]:
-    """Merge closest RGB pairs until palette <= MAX_FRAME_COLORS (255)."""
-    while len(palette) > MAX_FRAME_COLORS:
+def _limit_palette(rgb: bytearray, palette: list[RgbColor], max_colors: int = MAX_FRAME_COLORS) -> list[RgbColor]:
+    """Merge closest RGB pairs until palette <= max_colors."""
+    while len(palette) > max_colors:
         keep, drop = 0, 1
         best_dist = 1 << 30
         n = len(palette)
@@ -179,11 +180,23 @@ def _limit_palette(rgb: bytearray, palette: list[RgbColor]) -> list[RgbColor]:
     return palette
 
 
-def encode_frame_rgb(rgb_bytes: bytes, time_ms: int = 150) -> bytes:
+def _quantize_rgb_strip(rgb_bytes: bytes, width: int, height: int, max_colors: int) -> bytes | None:
+    """Quantize an RGB buffer with PIL MedianCut (no dithering). Returns None if PIL unavailable."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    img = Image.frombytes("RGB", (width, height), rgb_bytes)
+    quantized = img.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    return quantized.convert("RGB").tobytes()
+
+
+def encode_frame_rgb(rgb_bytes: bytes, time_ms: int = 150, max_colors: int = DEFAULT_MAX_COLORS) -> bytes:
     """Encode 16x16 RGB (768 bytes) into a Divoom 0xAA animation frame."""
     if len(rgb_bytes) != PIXEL_COUNT * 3:
         raise ValueError(f"Expected {PIXEL_COUNT * 3} RGB bytes, got {len(rgb_bytes)}")
     time_ms = max(0, min(0xFFFF, int(time_ms)))
+    limit = max(2, min(MAX_FRAME_COLORS, int(max_colors)))
     rgb = bytearray(rgb_bytes)
     seen: dict[RgbColor, int] = {}
     palette: list[RgbColor] = []
@@ -194,9 +207,21 @@ def encode_frame_rgb(rgb_bytes: bytes, time_ms: int = 150) -> bytes:
             seen[c] = len(palette)
             palette.append(c)
 
-    if len(palette) > MAX_FRAME_COLORS:
-        palette = _limit_palette(rgb, palette)
-        seen = {c: idx for idx, c in enumerate(palette)}
+    if len(palette) > limit:
+        q_bytes = _quantize_rgb_strip(bytes(rgb), MATRIX_SIZE, MATRIX_SIZE, limit)
+        if q_bytes is not None:
+            rgb = bytearray(q_bytes)
+            seen = {}
+            palette = []
+            for i in range(PIXEL_COUNT):
+                base = i * 3
+                c = (rgb[base], rgb[base + 1], rgb[base + 2])
+                if c not in seen:
+                    seen[c] = len(palette)
+                    palette.append(c)
+        if len(palette) > limit:
+            palette = _limit_palette(rgb, palette, limit)
+            seen = {c: idx for idx, c in enumerate(palette)}
 
     if len(palette) == 1:
         extra = (255, 255, 255) if palette[0] == (0, 0, 0) else (0, 0, 0)
@@ -230,11 +255,54 @@ def encode_frame_rgb(rgb_bytes: bytes, time_ms: int = 150) -> bytes:
     return header + bytes(pal_bytes) + bytes(pix_out)
 
 
-def encode_animation_frames(frames: Sequence[tuple[bytes, int]]) -> bytes:
-    """Encode list of (rgb_768_bytes, time_ms) into concatenated Divoom frames."""
+def encode_animation_frames(
+    frames: Sequence[tuple[bytes, int]],
+    max_colors: int = DEFAULT_MAX_COLORS,
+) -> bytes:
+    """Encode list of (rgb_768_bytes, time_ms) into concatenated Divoom frames with shared palette."""
     if not frames:
         raise ValueError("frames must not be empty")
-    return b"".join(encode_frame_rgb(rgb, t) for rgb, t in frames)
+    if len(frames) == 1:
+        return encode_frame_rgb(frames[0][0], frames[0][1], max_colors=max_colors)
+    limit = max(2, min(MAX_FRAME_COLORS, int(max_colors)))
+    unique_colors: set[RgbColor] = set()
+    exceeds = False
+    for rgb, _ in frames:
+        if len(rgb) != PIXEL_COUNT * 3:
+            raise ValueError(f"Expected {PIXEL_COUNT * 3} RGB bytes, got {len(rgb)}")
+        if not exceeds:
+            for i in range(0, len(rgb), 3):
+                unique_colors.add((rgb[i], rgb[i + 1], rgb[i + 2]))
+                if len(unique_colors) > limit:
+                    exceeds = True
+                    break
+
+    if exceeds:
+        n = len(frames)
+        width = MATRIX_SIZE * n
+        strip = bytearray(width * MATRIX_SIZE * 3)
+        row_stride = width * 3
+        frame_row = MATRIX_SIZE * 3
+        for idx, (rgb, _) in enumerate(frames):
+            x_off = idx * frame_row
+            for y in range(MATRIX_SIZE):
+                src = y * frame_row
+                dst = y * row_stride + x_off
+                strip[dst : dst + frame_row] = rgb[src : src + frame_row]
+        q_strip = _quantize_rgb_strip(bytes(strip), width, MATRIX_SIZE, limit)
+        if q_strip is not None:
+            remapped: list[tuple[bytes, int]] = []
+            for idx, (_, t) in enumerate(frames):
+                x_off = idx * frame_row
+                fr = bytearray(PIXEL_COUNT * 3)
+                for y in range(MATRIX_SIZE):
+                    src = y * row_stride + x_off
+                    dst = y * frame_row
+                    fr[dst : dst + frame_row] = q_strip[src : src + frame_row]
+                remapped.append((bytes(fr), t))
+            return b"".join(encode_frame_rgb(rgb, t, max_colors=limit) for rgb, t in remapped)
+
+    return b"".join(encode_frame_rgb(rgb, t, max_colors=limit) for rgb, t in frames)
 
 
 def build_still_command(rgb_bytes: bytes) -> tuple[int, bytes]:

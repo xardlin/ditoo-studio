@@ -1,13 +1,17 @@
-# Ditoo Studio artifacts & local user data
+# Ditoo Studio standalone repo ignores
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 data/
 state/
 versions/
 logs/
 dist/
+out/
+tmp/
+build_deps/
+.secrets/
 *.tmp
 *.key
-.secrets/
 bootstrap/uv.exe

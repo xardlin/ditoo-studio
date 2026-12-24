@@ -33,6 +33,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 import diagnostics  # noqa: E402
+import discover  # noqa: E402
 import protocol  # noqa: E402
 import themes  # noqa: E402
 from ble_manager import DitooBleManager  # noqa: E402
@@ -62,6 +63,13 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18787
 BOT_USERNAME = "Divolesyabot"
 STARTED_AT = time.time()
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
 
 def _read_version() -> str:
@@ -95,9 +103,15 @@ class StudioController:
         self._last_brightness: int = -1
         self._playlist_idx: int = 0
         self._last_playlist_ts: float = 0.0
+        self._restore_fail_count: int = 0
+        self._mix_paused: bool = False
         self._bg_task: asyncio.Task | None = None
         self._media_lock = asyncio.Lock()
         self._themes_meta: list[dict] = themes.list_themes_meta()
+
+    def _reset_restore_breaker(self) -> None:
+        self._restore_fail_count = 0
+        self._mix_paused = False
 
     def _schedule_restore(self) -> None:
         try:
@@ -143,18 +157,43 @@ class StudioController:
         self._last_brightness = br
         await self.refresh_weather(force=False)
         mode = self.settings.active_mode
-        if mode == "theme":
-            await self.apply_theme(self.settings.active_id)
+        if mode in ("theme", "theme_mix", "media", "playlist", "weather"):
+            if self._restore_fail_count >= 2:
+                self._mix_paused = True
+                log.warning(
+                    "Restore skipped for mode=%s after %d consecutive failures; waiting for user action",
+                    mode,
+                    self._restore_fail_count,
+                )
+                return
+            await asyncio.sleep(0.35)
+            if mode == "theme":
+                ok = await self.apply_theme(self.settings.active_id)
+            elif mode == "weather":
+                ok = await self.apply_weather_scene()
+            elif mode == "media":
+                ok = await self.apply_media(self.settings.active_id) if self.settings.active_id else True
+            elif mode == "playlist":
+                ok = await self._advance_playlist(force=True)
+            else:
+                ok = await self._advance_theme_mix(force=True)
+            if ok:
+                self._reset_restore_breaker()
+            elif getattr(self.ble, "_last_anim_superseded", False):
+                log.info("Restore for mode=%s superseded by a newer upload", mode)
+                return
+            else:
+                self._restore_fail_count += 1
+                if mode in ("theme_mix", "playlist") or self._restore_fail_count >= 2:
+                    self._mix_paused = True
+                log.warning(
+                    "Restore failed for mode=%s (fail_count=%d, mix_paused=%s)",
+                    mode,
+                    self._restore_fail_count,
+                    self._mix_paused,
+                )
         elif mode == "clock":
             await self.apply_clock(self.settings.clock_style, force=True)
-        elif mode == "weather":
-            await self.apply_weather_scene()
-        elif mode == "media" and self.settings.active_id:
-            await self.apply_media(self.settings.active_id)
-        elif mode == "playlist":
-            await self._advance_playlist(force=True)
-        elif mode == "theme_mix":
-            await self._advance_theme_mix(force=True)
         elif mode == "cloud":
             await self.ble.send_command(*protocol.build_cloud_channel())
         elif mode == "custom_channel":
@@ -195,7 +234,10 @@ class StudioController:
         self.settings.active_mode = "theme"
         self.settings.active_id = theme_id
         save_settings(self.settings_path, self.settings)
-        return await self._push_frames(frames)
+        sent = await self._push_frames(frames)
+        if sent:
+            self._reset_restore_breaker()
+        return sent
 
     async def apply_clock(self, style: str = "pastel", force: bool = False) -> bool:
         now = datetime.now()
@@ -208,7 +250,10 @@ class StudioController:
         temp = self.weather.temp_c if self.weather.ok else None
         f1 = themes.render_clock_frame(style, temp, self.weather.code, now, blink_colon=True)
         f2 = themes.render_clock_frame(style, temp, self.weather.code, now, blink_colon=False)
-        return await self._push_frames([(f1, 500), (f2, 500)])
+        sent = await self._push_frames([(f1, 500), (f2, 500)])
+        if sent:
+            self._reset_restore_breaker()
+        return sent
 
 
     async def apply_weather_scene(self) -> bool:
@@ -216,7 +261,10 @@ class StudioController:
         frames = themes.render_weather_scene(self.weather.code if self.weather.ok else 0)
         self.settings.active_mode = "weather"
         save_settings(self.settings_path, self.settings)
-        return await self._push_frames(frames)
+        sent = await self._push_frames(frames)
+        if sent:
+            self._reset_restore_breaker()
+        return sent
 
     async def apply_media(self, item_id: str) -> bool:
         anim = self.library.get_anim_bytes(item_id)
@@ -230,7 +278,10 @@ class StudioController:
         self.current_delay_ms = 140
         if not self.ble.connected:
             return False
-        return await self.ble.send_animation(anim)
+        sent = await self.ble.send_animation(anim)
+        if sent:
+            self._reset_restore_breaker()
+        return sent
 
     async def _advance_playlist(self, force: bool = False) -> bool:
         now = time.time()
@@ -284,9 +335,11 @@ class StudioController:
                 if self.settings.active_mode == "clock":
                     await self.apply_clock(self.settings.clock_style, force=False)
                 elif self.settings.active_mode == "playlist":
-                    await self._advance_playlist(force=False)
+                    if not self._mix_paused:
+                        await self._advance_playlist(force=False)
                 elif self.settings.active_mode == "theme_mix":
-                    await self._advance_theme_mix(force=False)
+                    if not self._mix_paused:
+                        await self._advance_theme_mix(force=False)
                 await self.refresh_weather(force=False)
             except asyncio.CancelledError:
                 break
@@ -294,12 +347,19 @@ class StudioController:
                 log.warning("Scheduler error: %s", exc)
 
 
-def _resolve_public_ip(url: str) -> tuple[str, str, int, str]:
+ALLOWED_DISCOVER_HOSTS = {"fonts.gstatic.com", "raw.githubusercontent.com"}
+
+
+def _resolve_public_ip(url: str, allowed_hosts: set[str] | None = None) -> tuple[str, str, int, str]:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("Разрешены только https:// ссылки")
-    host = parsed.hostname
+    host = parsed.hostname.lower()
+    if allowed_hosts is not None and host not in {h.lower() for h in allowed_hosts}:
+        raise ValueError("Источник не входит в список разрешённых")
     port = parsed.port or 443
+    if allowed_hosts is not None and port != 443:
+        raise ValueError("Разрешён только порт 443")
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -328,14 +388,18 @@ def _resolve_public_ip(url: str) -> tuple[str, str, int, str]:
     return host, pinned_ip, port, path
 
 
-def _fetch_public_media(url: str, max_bytes: int = 8 * 1024 * 1024) -> tuple[bytes, str]:
+def _fetch_public_media(
+    url: str,
+    max_bytes: int = 8 * 1024 * 1024,
+    allowed_hosts: set[str] | None = None,
+) -> tuple[bytes, str]:
     import http.client
     import ssl
 
     ctx = ssl.create_default_context()
     cur_url = url
     for _ in range(5):
-        host, pinned_ip, port, path = _resolve_public_ip(cur_url)
+        host, pinned_ip, port, path = _resolve_public_ip(cur_url, allowed_hosts=allowed_hosts)
         conn = http.client.HTTPSConnection(host, port, timeout=15, context=ctx)
         raw_sock = None
         try:
@@ -448,9 +512,12 @@ def create_app(controller: StudioController | None = None) -> Starlette:
 
     async def index(_req: Request):
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        v = urllib.parse.quote(APP_VERSION, safe=".-_")
+        html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={v}"', 1)
+        html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={v}"', 1)
         inject = f'<meta name="ditoo-csrf" content="{CSRF_TOKEN}" />'
         html = html.replace("</head>", f"  {inject}\n</head>", 1)
-        return HTMLResponse(html)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     async def api_health(_req: Request):
         return JSONResponse({
@@ -556,6 +623,61 @@ def create_app(controller: StudioController | None = None) -> Starlette:
 
     async def api_themes(_req: Request):
         return JSONResponse({"themes": ctrl._themes_meta})
+
+    async def api_theme_favorite(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        body = await _json_dict(req)
+        if body is None:
+            return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
+        tid = str(body.get("id", "")).strip()
+        if tid not in themes.THEMES:
+            return JSONResponse({"error": f"Unknown theme: {tid}"}, status_code=400)
+        favs = list(ctrl.settings.favorite_themes)
+        if tid in favs:
+            favs.remove(tid)
+        else:
+            favs.append(tid)
+        ctrl.settings.favorite_themes = favs
+        save_settings(ctrl.settings_path, ctrl.settings)
+        return JSONResponse({"ok": True, "favorites": ctrl.settings.favorite_themes})
+
+    async def api_discover(req: Request):
+        q = req.query_params.get("q", "")
+        cat = req.query_params.get("cat", "all")
+        refresh = req.query_params.get("refresh") == "1"
+        try:
+            offset = max(0, int(req.query_params.get("offset", "0")))
+            limit = max(1, min(48, int(req.query_params.get("limit", "24"))))
+        except ValueError:
+            return JSONResponse({"error": "Некорректные параметры пагинации"}, status_code=400)
+        res = await asyncio.to_thread(discover.search_catalog, ctrl.data_dir, q, cat, offset, limit, refresh)
+        return JSONResponse(res)
+
+    async def api_discover_install(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        body = await _json_dict(req)
+        if body is None:
+            return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
+        url = str(body.get("url", "")).strip()
+        title = str(body.get("title", "")).strip()[:40]
+        source_key = str(body.get("source_key", "")).strip()[:120]
+        play = bool(body.get("play", True))
+        try:
+            raw, fname = await asyncio.to_thread(
+                _fetch_public_media, url, MAX_UPLOAD_BYTES, ALLOWED_DISCOVER_HOSTS
+            )
+            if not (raw[:6] in (b"GIF87a", b"GIF89a") or raw[:8] == b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("Файл по ссылке не является GIF или PNG")
+            ext = ".gif" if raw[:6] in (b"GIF87a", b"GIF89a") else ".png"
+            safe_fname = f"{title}{ext}" if title else fname
+            async with ctrl._media_lock:
+                entry = await asyncio.to_thread(ctrl.library.add, raw, safe_fname, source_key)
+            sent = await ctrl.apply_media(entry["id"]) if play else False
+            return JSONResponse({"ok": True, "item": entry, "sent": sent})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def api_apply_theme(req: Request):
         if not _check_origin(req, require_csrf=True):
@@ -757,8 +879,13 @@ def create_app(controller: StudioController | None = None) -> Starlette:
     async def api_media_delete(req: Request):
         if not _check_origin(req, require_csrf=True):
             return JSONResponse({"error": "Forbidden"}, status_code=403)
+        item_id = req.path_params["item_id"]
         async with ctrl._media_lock:
-            ok = await asyncio.to_thread(ctrl.library.delete, req.path_params["item_id"])
+            ok = await asyncio.to_thread(ctrl.library.delete, item_id)
+        if ok and ctrl.settings.active_mode == "media" and ctrl.settings.active_id == item_id:
+            ctrl.settings.active_mode = "keep"
+            ctrl.settings.active_id = ""
+            save_settings(ctrl.settings_path, ctrl.settings)
         return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
 
     async def api_themes_mix(req: Request):
@@ -767,6 +894,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         ctrl.settings.active_mode = "theme_mix"
         save_settings(ctrl.settings_path, ctrl.settings)
         sent = await ctrl._advance_theme_mix(force=True)
+        if sent:
+            ctrl._reset_restore_breaker()
         return JSONResponse({"ok": True, "sent": sent, "active_id": ctrl.settings.active_id})
 
     async def api_paint(req: Request):
@@ -906,6 +1035,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         ctrl.settings.active_mode = "playlist"
         save_settings(ctrl.settings_path, ctrl.settings)
         sent = await ctrl._advance_playlist(force=True)
+        if sent:
+            ctrl._reset_restore_breaker()
         return JSONResponse({"ok": True, "sent": sent})
 
     async def _handle_bleak_error(_req: Request, _exc: BleakError) -> JSONResponse:
@@ -920,7 +1051,10 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         Route("/api/status", api_status),
         Route("/api/autostart", api_autostart, methods=["POST"]),
         Route("/api/themes", api_themes),
+        Route("/api/themes/favorite", api_theme_favorite, methods=["POST"]),
         Route("/api/themes/mix", api_themes_mix, methods=["POST"]),
+        Route("/api/discover", api_discover, methods=["GET"]),
+        Route("/api/discover/install", api_discover_install, methods=["POST"]),
         Route("/api/theme", api_apply_theme, methods=["POST"]),
         Route("/api/paint", api_paint, methods=["POST"]),
         Route("/api/clock", api_clock, methods=["POST"]),
@@ -937,7 +1071,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         Route("/api/media/{item_id}/playlist", api_media_toggle, methods=["POST"]),
         Route("/api/media/{item_id}", api_media_delete, methods=["DELETE"]),
         Route("/api/playlist/start", api_playlist_start, methods=["POST"]),
-        Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
+        Mount("/static", _NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static"),
     ]
     return Starlette(
         routes=routes,

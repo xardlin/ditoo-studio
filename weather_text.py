@@ -5,7 +5,7 @@ import json
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +39,25 @@ class StudioSettings:
     active_id: str = "sakura"
     clock_style: str = "pastel"
     preferred_address: str = ""
+    favorite_themes: list[str] = field(default_factory=list)
+
+
+def _sanitize_favorites(raw_favs: object, limit: int = 200) -> list[str]:
+    if not isinstance(raw_favs, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_favs:
+        if not isinstance(item, str):
+            continue
+        tid = item.strip()
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+        out.append(tid)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def load_settings(path: Path) -> StudioSettings:
@@ -46,7 +65,11 @@ def load_settings(path: Path) -> StudioSettings:
         return StudioSettings()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return StudioSettings()
         valid = {k: v for k, v in raw.items() if k in StudioSettings.__dataclass_fields__}
+        if "favorite_themes" in valid:
+            valid["favorite_themes"] = _sanitize_favorites(valid["favorite_themes"])
         return StudioSettings(**valid)
     except Exception:
         return StudioSettings()

@@ -32,6 +32,28 @@ namespace DitooStudio
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
 
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        // Matches web UI palette: --bg #120d1b, --text #f7edf5, subtle plum border #382b46 (COLORREF = 0x00BBGGRR)
+        public static void ApplyDarkTitleBar(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int dark = 1;
+                int hr = DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
+                if (hr != 0) DwmSetWindowAttribute(hwnd, 19, ref dark, sizeof(int));
+                int caption = 0x001B0D12;
+                int text = 0x00F5EDF7;
+                int border = 0x00462B38;
+                DwmSetWindowAttribute(hwnd, 35, ref caption, sizeof(int));
+                DwmSetWindowAttribute(hwnd, 36, ref text, sizeof(int));
+                DwmSetWindowAttribute(hwnd, 34, ref border, sizeof(int));
+            }
+            catch { }
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         public struct JOBOBJECT_BASIC_LIMIT_INFORMATION
         {
@@ -224,7 +246,7 @@ namespace DitooStudio
             Size = new Size(1160, 780);
             MinimumSize = new Size(760, 560);
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(18, 11, 30);
+            BackColor = Color.FromArgb(18, 13, 27);
 
             string icoPath = Path.Combine(_appRoot, "docs", "assets", "ditoo-studio.ico");
             _appIcon = File.Exists(icoPath) ? new Icon(icoPath) : SystemIcons.Application;
@@ -235,7 +257,7 @@ namespace DitooStudio
                 Dock = DockStyle.Fill,
                 Text = "Запуск Ditoo Studio ✨\nПодключаю панель управления…",
                 ForeColor = Color.FromArgb(255, 190, 224),
-                BackColor = Color.FromArgb(18, 11, 30),
+                BackColor = Color.FromArgb(18, 13, 27),
                 Font = new Font("Segoe UI", 14, FontStyle.Regular),
                 TextAlign = ContentAlignment.MiddleCenter
             };
@@ -274,6 +296,12 @@ namespace DitooStudio
                 Opacity = 0;
             }
             Task.Run(() => StartBackendAndLoad(startMinimized));
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            NativeMethods.ApplyDarkTitleBar(Handle);
         }
 
         private void OnFirstShown(object sender, EventArgs e)

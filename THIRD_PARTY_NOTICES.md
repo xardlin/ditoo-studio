@@ -14,3 +14,7 @@ Ditoo Studio incorporates protocol documentation, sprite assets, and animation c
   https://github.com/matths/rpi-ws281x-tixy
 - **4ch1m/pixoo-rest** (MIT) — URL GIF/image import concept (re-implemented with strict HTTPS + SSRF IP allowlist guards).
   https://github.com/4ch1m/pixoo-rest
+- **Google Noto Animated Emoji** (CC BY 4.0) — Animated emoji source frames processed into 16×16 pixel-art packs for glam/cute/cozy/weather themes.
+  https://github.com/googlefonts/noto-emoji
+- **vams-skn/moon-prism-pixels** — Sailor Scouts transformation pixel animations (`moon.gif`, `venus.gif`, `mercury.gif`, `mars.gif`, `jupiter.gif`).
+  https://github.com/vams-skn/moon-prism-pixels
