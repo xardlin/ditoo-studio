@@ -31,6 +31,9 @@ def _clear_provider_caches() -> None:
         dp._divoom_inflight.clear()
     with dp._lametric_cache_lock:
         dp._lametric_cache.clear()
+    with server._discover_raw_cache_lock:
+        server._discover_raw_cache.clear()
+        server._discover_raw_cache_bytes = 0
 
 
 @pytest.fixture(autouse=True)
@@ -350,6 +353,7 @@ def test_lametric_search_clears_category_filters_animated_and_maps_urls(monkeypa
     assert len(res_anim["items"]) == 1
     assert res_anim["items"][0]["id"] == "lametric:101"
     assert res_anim["items"][0]["url"].endswith("/101.gif")
+    assert res_anim["items"][0]["thumb_url"].endswith("/101_icon_thumb.gif")
     assert res_anim["items"][0]["animated"] is True
 
     # animated_only=False keeps both and maps GIF vs PNG URLs correctly
@@ -357,7 +361,9 @@ def test_lametric_search_clears_category_filters_animated_and_maps_urls(monkeypa
     assert res_all["offline"] is False
     assert len(res_all["items"]) == 2
     assert res_all["items"][0]["url"].endswith("/101.gif")
+    assert res_all["items"][0]["thumb_url"].endswith("/101_icon_thumb.gif")
     assert res_all["items"][1]["url"].endswith("/202_icon_thumb.png")
+    assert res_all["items"][1]["thumb_url"].endswith("/202_icon_thumb.png")
     assert res_all["items"][1]["animated"] is False
 
 
@@ -495,3 +501,134 @@ def test_server_discover_install_with_divoom_id(tmp_path: Path, monkeypatch: pyt
         j2 = r2.json()
         assert j2["ok"] is True
         assert j2["item"]["id"] == j1["item"]["id"]
+
+
+def test_server_discover_preview_guards_cache_and_zero_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    gif_bytes = _tiny_gif_bytes()
+    url_calls = 0
+    divoom_calls = 0
+
+    def _fake_fetch_url(url: str, _max_bytes: int, allowed_hosts: set[str] | None):
+        nonlocal url_calls
+        url_calls += 1
+        assert "raw.githubusercontent.com" in (allowed_hosts or set())
+        assert url.startswith("https://raw.githubusercontent.com/")
+        return gif_bytes, "sample.gif"
+
+    def _fake_fetch_divoom(_d: Path, gid: str) -> bytes:
+        nonlocal divoom_calls
+        divoom_calls += 1
+        assert gid == "4568437"
+        return gif_bytes
+
+    monkeypatch.setattr(server, "_fetch_public_media", _fake_fetch_url)
+    monkeypatch.setattr(dp, "fetch_divoom_gif_bytes", _fake_fetch_divoom)
+
+    ctrl, app = _make_client(tmp_path)
+    before_ids = [it["id"] for it in ctrl.library.list()]
+    before_files = set(ctrl.library.items_dir.iterdir())
+    with TestClient(app) as client:
+        # CSRF 403 without token
+        assert client.post("/api/discover/preview", json={"divoom_id": "4568437"}).status_code == 403
+        hdr = _csrf_headers(client)
+
+        # Invalid divoom_id -> 400
+        assert client.post("/api/discover/preview", headers=hdr, json={"divoom_id": "../bad"}).status_code == 400
+
+        # Valid mocked URL -> 16x16 preview with opts, zero library write, cached on 2nd call
+        good_url = "https://raw.githubusercontent.com/keschyfoo/pixel-frames/main/images/test.gif"
+        r1 = client.post(
+            "/api/discover/preview",
+            headers=hdr,
+            json={"url": good_url, "speed": 1.5, "bg": "white", "fit": "cover", "dither": True},
+        )
+        r2 = client.post(
+            "/api/discover/preview",
+            headers=hdr,
+            json={"url": good_url, "speed": 2.0, "bg": "black", "fit": "contain", "dither": False},
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        p1, p2 = r1.json(), r2.json()
+        assert p1["ok"] is True and p1["speed"] == 1.5 and p1["bg"] == "white" and p1["fit"] == "cover" and p1["dither"] is True
+        assert p2["ok"] is True and p2["speed"] == 2.0 and p2["bg"] == "black" and p2["fit"] == "contain" and p2["dither"] is False
+        assert len(p1["frames"]) >= 1 and all(len(fr) == 256 for fr in p1["frames"])
+        assert url_calls == 1
+
+        # Valid mocked divoom_id -> 16x16 preview, zero library write, cached on 2nd call
+        d1 = client.post("/api/discover/preview", headers=hdr, json={"divoom_id": "4568437", "speed": 1.5, "bg": "black", "fit": "contain"})
+        d2 = client.post("/api/discover/preview", headers=hdr, json={"divoom_id": "4568437", "speed": 2.0, "bg": "white", "fit": "cover"})
+        assert d1.status_code == 200 and d2.status_code == 200
+        assert len(d1.json()["frames"]) >= 1 and all(len(fr) == 256 for fr in d1.json()["frames"])
+        assert divoom_calls == 1
+        assert [it["id"] for it in ctrl.library.list()] == before_ids
+        assert set(ctrl.library.items_dir.iterdir()) == before_files
+
+
+def test_server_discover_preview_ssrf_rejects_non_allowlisted_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(server.socket, "getaddrinfo", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no dns")))
+    _ctrl, app = _make_client(tmp_path)
+    with TestClient(app) as client:
+        hdr = _csrf_headers(client)
+        bad = client.post("/api/discover/preview", headers=hdr, json={"url": "https://evil.example.com/a.gif"})
+        assert bad.status_code == 400
+
+
+def test_server_discover_install_forwards_opts_replace_and_preserves_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    gif_bytes = _tiny_gif_bytes()
+    monkeypatch.setattr(dp, "fetch_divoom_gif_bytes", lambda _d, _gid: gif_bytes)
+
+    ctrl, app = _make_client(tmp_path)
+    orig_add = ctrl.library.add
+    seen_calls: list[dict] = []
+
+    def _spy_add(raw, fname, source_key="", **kwargs):
+        seen_calls.append({"source_key": source_key, **kwargs})
+        return orig_add(raw, fname, source_key, **kwargs)
+
+    monkeypatch.setattr(ctrl.library, "add", _spy_add)
+    with TestClient(app) as client:
+        hdr = _csrf_headers(client)
+        r1 = client.post("/api/discover/install", headers=hdr, json={"divoom_id": "2020", "title": "Tune", "play": False})
+        assert r1.status_code == 200
+        item_id = r1.json()["item"]["id"]
+        ctrl.library.set_playlist(item_id, False)
+
+        r2 = client.post(
+            "/api/discover/install",
+            headers=hdr,
+            json={"divoom_id": "2020", "title": "Tune", "play": False, "speed": 2.0, "bg": "white", "fit": "cover", "dither": True},
+        )
+        assert r2.status_code == 200
+        j2 = r2.json()["item"]
+        assert j2["id"] == item_id
+        assert j2["in_playlist"] is False
+        assert seen_calls[-1] == {
+            "source_key": "divoom:2020",
+            "replace": True,
+            "speed": 2.0,
+            "bg": "white",
+            "fit": "cover",
+            "dither": True,
+        }
+
+
+def test_server_discover_surprise_and_exclude_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seen: list[list[str]] = []
+
+    def _fake_pick(exclude_ids=None):
+        exc = list(exclude_ids or [])
+        seen.append(exc)
+        return {"id": "pf:jellyfish", "title": "Jellyfish", "url": "https://example.com/j.gif"}
+
+    monkeypatch.setattr(discover, "pick_random_featured", _fake_pick)
+    _ctrl, app = _make_client(tmp_path)
+    with TestClient(app) as client:
+        r = client.get("/api/discover/surprise")
+        assert r.status_code == 200
+        assert r.json() == {"item": {"id": "pf:jellyfish", "title": "Jellyfish", "url": "https://example.com/j.gif"}}
+        assert seen[-1] == []
+
+        ids_25 = [f"id{i}" for i in range(25)]
+        r_exc = client.get("/api/discover/surprise", params={"exclude": " , ".join(ids_25)})
+        assert r_exc.status_code == 200
+        assert seen[-1] == ids_25[:20]

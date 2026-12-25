@@ -203,3 +203,22 @@ def test_box_downscale_preserves_64px_single_pixel_star():
     img.putpixel((21, 21), (255, 255, 255, 255))
     rgb = media_import._crop_bbox_to_16x16_rgb(img, (0, 0, 64, 64))
     assert any(c > 0 for c in rgb), "64x64 single-pixel star must survive BOX downscale to 16x16"
+
+
+def test_pick_random_featured_excludes_fallback_and_copies():
+    all_ids = [it["id"] for it in discover.CURATED_FEATURED]
+    assert len(all_ids) >= 2
+
+    # Excludes all except one -> must always return that remaining item
+    keep_id = all_ids[0]
+    picked = discover.pick_random_featured(set(all_ids[1:]))
+    assert picked["id"] == keep_id
+
+    # Mutating returned dict must not mutate CURATED_FEATURED
+    orig_title = discover.CURATED_FEATURED[0]["title"]
+    picked["title"] = "MUTATED"
+    assert discover.CURATED_FEATURED[0]["title"] == orig_title
+
+    # Excluding all IDs falls back to full CURATED_FEATURED
+    fallback = discover.pick_random_featured(all_ids)
+    assert fallback["id"] in set(all_ids)

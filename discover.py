@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -641,3 +642,12 @@ def search_catalog(
     matched.sort(key=lambda it: _catalog_rank(it, demote_smileys=demote_smileys))
     page = matched[eff_offset : eff_offset + eff_limit]
     return _build_response(page, len(matched), eff_offset, eff_limit, offline, UI_CATEGORIES, source_clean, sort_clean)
+
+
+def pick_random_featured(exclude_ids: set[str] | list[str] | None = None) -> dict:
+    """Pick 1 random item from CURATED_FEATURED, excluding given IDs when possible."""
+    excluded = set(exclude_ids) if exclude_ids else set()
+    pool = [it for it in CURATED_FEATURED if it.get("id") not in excluded]
+    if not pool:
+        pool = CURATED_FEATURED
+    return dict(random.choice(pool))

@@ -214,6 +214,7 @@ namespace DitooStudio
         private readonly int _preferredPort;
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _statusItem;
+        private readonly ToolStripMenuItem _offItem;
         private readonly ToolStripMenuItem _autostartItem;
         private readonly Label _splashLabel;
         private readonly IntPtr _job;
@@ -234,6 +235,7 @@ namespace DitooStudio
         private string _csrfToken = "";
         private string _lastTrayTip = "";
         private string _lastStatusText = "";
+        private string _lastOffText = "";
         private bool _forceExit;
         private bool _balloonShown;
         private bool _ready;
@@ -281,7 +283,7 @@ namespace DitooStudio
             openItem.Font = new Font(openItem.Font, FontStyle.Bold);
             var favItem = new ToolStripMenuItem("★ Избранное", null, (s, e) => SendApiPost("/api/themes/favorites_mix", "{}"));
             var clockItem = new ToolStripMenuItem("🌤️ Часы с погодой", null, (s, e) => SendApiPost("/api/clock", "{\"style\":\"pastel\"}"));
-            var offItem = new ToolStripMenuItem("🌙 Экран выкл", null, (s, e) => SendApiPost("/api/controls", "{\"action\":\"screen_off\"}"));
+            _offItem = new ToolStripMenuItem("🌙 Экран выкл", null, (s, e) => SendApiPost("/api/controls", "{\"action\":\"screen_off\"}"));
             var cloudItem = new ToolStripMenuItem("🎀 Родные гифки колонки", null, (s, e) => SendApiPost("/api/hardware", "{\"kind\":\"cloud_channel\"}"));
             var mixItem = new ToolStripMenuItem("🔀 Микс тем", null, (s, e) => SendApiPost("/api/themes/mix", "{}"));
             var reconnectItem = new ToolStripMenuItem("🔄 Переподключить", null, (s, e) => SendApiPost("/api/controls", "{\"action\":\"reconnect\"}"));
@@ -294,7 +296,7 @@ namespace DitooStudio
                 new ToolStripSeparator(),
                 favItem,
                 clockItem,
-                offItem,
+                _offItem,
                 cloudItem,
                 mixItem,
                 reconnectItem,
@@ -804,6 +806,10 @@ namespace DitooStudio
             bool npActive = ExtractJsonBool(npJson, "active");
             string npTitle = CleanSingleLine(ExtractJsonString(npJson, "title"));
 
+            string settingsJson = ExtractJsonSection(json, "settings");
+            string activeMode = ExtractJsonString(settingsJson, "active_mode").ToLowerInvariant();
+            string offText = activeMode == "off" ? "☀️ Экран вкл" : "🌙 Экран выкл";
+
             string menuText;
             string tip;
             switch (bleState)
@@ -839,10 +845,10 @@ namespace DitooStudio
             }
             if (menuText.Length > 72) menuText = menuText.Substring(0, 71) + "…";
             tip = TruncateTrayText(tip);
-            ApplyTrayStatus(menuText, tip);
+            ApplyTrayStatus(menuText, tip, offText);
         }
 
-        private void ApplyTrayStatus(string menuText, string tip)
+        private void ApplyTrayStatus(string menuText, string tip, string offText)
         {
             if (_forceExit || IsDisposed || Disposing || !IsHandleCreated) return;
             try
@@ -856,6 +862,11 @@ namespace DitooStudio
                         {
                             _lastStatusText = menuText;
                             _statusItem.Text = menuText;
+                        }
+                        if (_offItem != null && _lastOffText != offText)
+                        {
+                            _lastOffText = offText;
+                            _offItem.Text = offText;
                         }
                         if (_tray != null && _lastTrayTip != tip)
                         {

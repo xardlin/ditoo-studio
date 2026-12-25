@@ -45,7 +45,7 @@
           <button class="btn btn-soft" data-hw="cloud_channel">🎀 Родные гифки</button>
           <button class="btn btn-soft" data-action="keyboard">⌨️ Подсветка</button>
           <button class="btn btn-soft" data-action="reconnect">🔄 Связь</button>
-          <button class="btn btn-ghost" data-action="screen_off">🌙 Экран выкл</button>
+          <button id="screenOffBtn" class="btn btn-ghost" data-action="screen_off" aria-pressed="false">🌙 Экран выкл</button>
         </div>
       </div>
 
@@ -215,6 +215,22 @@
         <label class="visually-hidden" for="discoverSearch">Поиск новых тем и GIF</label>
         <input id="discoverSearch" class="search-input" type="search" placeholder="неон, космос, медуза, лоуфай, аквариум, уют…" autocomplete="off" />
         <button id="discoverBtn" type="button" class="btn btn-accent">Найти</button>
+        <button id="discoverSurpriseBtn" type="button" class="btn btn-soft" title="Случайная GIF из подборки">🎲 Случайный шедевр</button>
+      </div>
+      <div id="discoverSurpriseBar" class="discover-surprise-bar" hidden aria-live="polite">
+        <div class="surprise-thumb-wrap">
+          <img id="discoverSurpriseThumb" class="is-pixel" width="36" height="36" referrerpolicy="no-referrer" alt="" />
+          <span id="discoverSurpriseFallback" class="surprise-fallback" aria-hidden="true" hidden>✨</span>
+        </div>
+        <div class="surprise-info">
+          <span class="surprise-kicker">Случайный шедевр</span>
+          <strong id="discoverSurpriseTitle" class="surprise-title"></strong>
+        </div>
+        <div class="surprise-actions">
+          <button id="discoverSurpriseTuneBtn" type="button" class="btn btn-soft" title="Настроить 16×16" aria-label="Настроить 16×16">⚙</button>
+          <button id="discoverSurpriseDelBtn" type="button" class="btn btn-danger" title="Удалить из «Свои GIF»" aria-label="Удалить из Свои GIF">🗑</button>
+          <button id="discoverSurpriseAgainBtn" type="button" class="btn btn-accent">🎲 Ещё</button>
+        </div>
       </div>
       <div id="discoverControls" class="discover-controls" hidden>
         <select id="discoverSort" class="studio-sel" aria-label="Сортировка" hidden>

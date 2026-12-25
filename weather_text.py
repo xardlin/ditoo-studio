@@ -37,6 +37,8 @@ class StudioSettings:
     playlist_interval_sec: int = 45
     active_mode: str = "keep"  # keep | theme | clock | media | playlist | theme_mix | weather | text | cloud | custom_channel | slot | off
     active_id: str = "sakura"
+    pre_off_mode: str = ""
+    pre_off_id: str = ""
     clock_style: str = "pastel"
     preferred_address: str = ""
     favorite_themes: list[str] = field(default_factory=list)

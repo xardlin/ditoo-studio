@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 import uuid
@@ -398,13 +399,19 @@ class MediaLibrary:
         bg: str | tuple[int, int, int] = "black",
         fit: str = "contain",
         dither: bool = False,
+        replace: bool = False,
     ) -> dict:
         key = (source_key or "").strip()
+        existing: dict | None = None
         if key:
-            for existing in self._items.values():
-                if existing.get("source_key") == key:
-                    if (self.items_dir / f"{existing['id']}.d16").exists():
-                        return existing
+            for item in self._items.values():
+                if item.get("source_key") == key:
+                    existing = item
+                    break
+            if existing is not None and not replace:
+                if (self.items_dir / f"{existing['id']}.d16").exists():
+                    return existing
+                existing = None
         frames = convert_upload_to_frames(
             raw,
             filename,
@@ -414,11 +421,67 @@ class MediaLibrary:
             dither=dither,
         )
         anim_bytes, used_frames = _encode_within_ble_budget(frames)
+        delays = [d for _, d in used_frames]
+        preview = [rgb_to_hex_list(rgb) for rgb, _ in used_frames]
+        preview_json = json.dumps(preview, separators=(",", ":"))
+        if replace and existing is not None:
+            eid = str(existing["id"])
+            anim_path = self.items_dir / f"{eid}.d16"
+            preview_path = self.items_dir / f"{eid}.preview.json"
+            anim_tmp = self.items_dir / f"{eid}.d16.tmp"
+            preview_tmp = self.items_dir / f"{eid}.preview.json.tmp"
+            old_meta = dict(existing)
+            old_anim = anim_path.read_bytes() if anim_path.exists() else None
+            old_preview = preview_path.read_bytes() if preview_path.exists() else None
+            replaced_preview = False
+            replaced_anim = False
+            try:
+                anim_tmp.write_bytes(anim_bytes)
+                preview_tmp.write_text(preview_json, encoding="utf-8")
+                os.replace(preview_tmp, preview_path)
+                replaced_preview = True
+                os.replace(anim_tmp, anim_path)
+                replaced_anim = True
+                if (filename or "").strip():
+                    existing["name"] = _safe_name(filename)
+                existing["frame_count"] = len(used_frames)
+                existing["avg_ms"] = int(sum(delays) / len(delays))
+                existing["delays_ms"] = delays
+                existing["thumb"] = preview[0]
+                existing["created_at"] = time.time()
+                self._save()
+                return existing
+            except Exception:
+                existing.clear()
+                existing.update(old_meta)
+                if replaced_preview:
+                    try:
+                        if old_preview is not None:
+                            preview_tmp.write_bytes(old_preview)
+                            os.replace(preview_tmp, preview_path)
+                        else:
+                            preview_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if replaced_anim:
+                    try:
+                        if old_anim is not None:
+                            anim_tmp.write_bytes(old_anim)
+                            os.replace(anim_tmp, anim_path)
+                        else:
+                            anim_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                for tmp in (anim_tmp, preview_tmp):
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         item_id = uuid.uuid4().hex[:10]
         anim_path = self.items_dir / f"{item_id}.d16"
         anim_path.write_bytes(anim_bytes)
-        delays = [d for _, d in used_frames]
-        preview = [rgb_to_hex_list(rgb) for rgb, _ in used_frames]
         entry = {
             "id": item_id,
             "name": _safe_name(filename),
@@ -431,7 +494,7 @@ class MediaLibrary:
             "source_key": key,
         }
         (self.items_dir / f"{item_id}.preview.json").write_text(
-            json.dumps(preview, separators=(",", ":")), encoding="utf-8"
+            preview_json, encoding="utf-8"
         )
         self._items[item_id] = entry
         self._save()

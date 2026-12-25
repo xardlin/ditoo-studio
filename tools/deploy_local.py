@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import os
 import shutil
@@ -19,20 +21,68 @@ STATE_FILE = Path(os.environ["LOCALAPPDATA"]) / "DitooStudio" / "state" / "activ
 EXE_PATH = INSTALL_DIR / "DitooStudio.exe"
 
 
+def _parse_tasklist_pids(output: str, image_name: str = "DitooStudio.exe") -> list[str]:
+    pids: list[str] = []
+    target = image_name.lower()
+    for row in csv.reader(output.splitlines()):
+        if len(row) >= 2 and row[0].strip().lower() == target:
+            pids.append(row[1].strip())
+    return pids
+
+
 def stop_ditoo_only() -> None:
     subprocess.run(
         ["taskkill", "/IM", "DitooStudio.exe", "/F", "/T"],
         capture_output=True,
     )
-    for _ in range(20):
+    out = ""
+    for _ in range(40):
         out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq DitooStudio.exe", "/NH"],
+            ["tasklist", "/FI", "IMAGENAME eq DitooStudio.exe", "/NH", "/FO", "CSV"],
             capture_output=True,
             text=True,
         ).stdout
-        if "DitooStudio.exe" not in out:
+        if "DitooStudio.exe".lower() not in out.lower():
             return
         time.sleep(0.25)
+    pids = _parse_tasklist_pids(out, "DitooStudio.exe")
+    pid_info = ", ".join(pids) if pids else (out.strip() or "unknown")
+    raise SystemExit(f"DitooStudio.exe still running (PID: {pid_info}) — aborting deploy before copy")
+
+
+def sync_requirements(rt_py: Path, req_path: Path) -> None:
+    if not req_path.exists():
+        raise SystemExit(f"Requirements file missing: {req_path}")
+    if not rt_py.exists():
+        raise SystemExit(f"Bundled runtime Python missing: {rt_py}")
+    sha = hashlib.sha256(req_path.read_bytes()).hexdigest()
+    stamp_path = rt_py.parent / ".req_sha256"
+    if stamp_path.exists():
+        try:
+            current = stamp_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            current = ""
+        if current == sha:
+            return
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        raise SystemExit("uv executable not found on PATH — aborting requirements sync")
+    print(f"Syncing requirements into {rt_py} (sha256={sha[:12]}...)...")
+    res = subprocess.run(
+        [uv_bin, "pip", "install", "--python", str(rt_py), "--break-system-packages", "-r", str(req_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if res.returncode != 0:
+        raise SystemExit(
+            f"uv pip install failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+        )
+    tmp = stamp_path.parent / (stamp_path.name + ".tmp")
+    tmp.write_text(sha + "\n", encoding="utf-8")
+    os.replace(tmp, stamp_path)
+    print(f"Updated {stamp_path}.")
 
 
 def main() -> None:
@@ -48,6 +98,8 @@ def main() -> None:
     print(f"Stopping DitooStudio.exe (target v{version}, seq={args.seq})...")
     stop_ditoo_only()
 
+    sync_requirements(INSTALL_DIR / "runtime" / "python.exe", ROOT / "requirements.txt")
+
     copied = 0
     for rel in pub.UPDATE_FILES:
         src = ROOT / rel
@@ -57,7 +109,12 @@ def main() -> None:
         copied += 1
 
     built_exe = ROOT / "out" / "ditoo_desktop" / "shell" / "DitooStudio.exe"
-    if built_exe.exists() and EXE_PATH.exists():
+    if not built_exe.exists():
+        print(
+            f"WARNING: fresh built shell exe not found at {built_exe}; keeping existing installed DitooStudio.exe",
+            file=sys.stderr,
+        )
+    elif EXE_PATH.exists():
         shutil.copy2(built_exe, EXE_PATH)
         print("Updated DitooStudio.exe shell.")
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 import ipaddress
 import logging
@@ -12,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -240,6 +242,63 @@ class StudioController:
             return
         elif mode == "off":
             await self.ble.send_command(*protocol.build_screen_off(br))
+
+    async def restore_after_screen_off(self) -> bool:
+        """Turn the display back on, restoring the mode/item active before screen_off."""
+        mode = (self.settings.pre_off_mode or "").strip()
+        tid = (self.settings.pre_off_id or "").strip()
+        if mode in ("", "off", "keep", "text", "paint"):
+            if tid and tid in themes.THEMES:
+                mode = "theme"
+            else:
+                mode = "clock"
+                tid = self.settings.clock_style
+        self.settings.active_mode = mode
+        self.settings.active_id = tid
+        save_settings(self.settings_path, self.settings)
+        self._reset_restore_breaker()
+        br = scheduled_brightness(self.settings)
+        if self.ble.connected:
+            await self.ble.send_command(*protocol.build_brightness(br))
+            self._last_brightness = br
+            await asyncio.sleep(0.15)
+        if mode == "theme" and tid in themes.THEMES:
+            return await self.apply_theme(tid)
+        if mode == "media" and tid:
+            return await self.apply_media(tid)
+        if mode == "weather":
+            return await self.apply_weather_scene()
+        if mode == "playlist":
+            return await self._advance_playlist(force=True)
+        if mode == "favorites_mix":
+            ok, _ = await self._advance_favorites_mix(force=True)
+            return ok
+        if mode == "theme_mix":
+            return await self._advance_theme_mix(force=True)
+        if mode == "cloud":
+            return await self.ble.send_command(*protocol.build_cloud_channel()) if self.ble.connected else False
+        if mode == "custom_channel":
+            return await self.ble.send_command(*protocol.build_custom_channel()) if self.ble.connected else False
+        if mode == "slot":
+            try:
+                slot = max(0, min(2, int(tid or 0)))
+            except ValueError:
+                slot = 0
+            if not self.ble.connected:
+                return False
+            ok = True
+            for cmd_op, payload in protocol.build_show_slot(slot):
+                ok = await self.ble.send_command(cmd_op, payload) and ok
+            return ok
+        if mode == "vj":
+            try:
+                idx = max(0, min(15, int(tid or 0)))
+            except ValueError:
+                idx = 0
+            return await self.ble.send_command(*protocol.build_vj(idx)) if self.ble.connected else False
+        if mode == "native_clock":
+            return await self.ble.send_command(*protocol.build_clock(0, (255, 153, 204), True, True, True, True)) if self.ble.connected else False
+        return await self.apply_clock(self.settings.clock_style, force=True)
 
     async def _push_frames(self, frames: list[tuple[bytes, int]]) -> bool:
         self.current_preview = [rgb_to_hex_list(rgb) for rgb, _ in frames[:16]]
@@ -636,6 +695,97 @@ def _fetch_public_media(
     raise ValueError("Слишком много редиректов")
 
 
+_DISCOVER_RAW_CACHE_TTL = 60.0
+_DISCOVER_RAW_CACHE_MAX_ENTRIES = 8
+_DISCOVER_RAW_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+_DISCOVER_RAW_CACHE_MAX_ITEM_BYTES = 4 * 1024 * 1024
+_discover_raw_cache: OrderedDict[str, tuple[float, bytes, str]] = OrderedDict()
+_discover_raw_cache_bytes = 0
+_discover_raw_cache_lock = threading.Lock()
+
+
+class _DiscoverUpstreamError(Exception):
+    """Raised when an upstream Discover provider (e.g. Divoom) fails."""
+
+
+def _discover_cache_get(key: str) -> tuple[bytes, str] | None:
+    global _discover_raw_cache_bytes
+    now = time.monotonic()
+    with _discover_raw_cache_lock:
+        item = _discover_raw_cache.get(key)
+        if item is None:
+            return None
+        ts, raw, fname = item
+        if now - ts >= _DISCOVER_RAW_CACHE_TTL:
+            _discover_raw_cache.pop(key, None)
+            _discover_raw_cache_bytes = max(0, _discover_raw_cache_bytes - len(raw))
+            return None
+        _discover_raw_cache.move_to_end(key)
+        return raw, fname
+
+
+def _discover_cache_put(key: str, raw: bytes, fname: str) -> None:
+    global _discover_raw_cache_bytes
+    if not raw or len(raw) > _DISCOVER_RAW_CACHE_MAX_ITEM_BYTES:
+        return
+    now = time.monotonic()
+    with _discover_raw_cache_lock:
+        expired = [k for k, (ts, _, _) in _discover_raw_cache.items() if now - ts >= _DISCOVER_RAW_CACHE_TTL]
+        for k in expired:
+            _, old_raw, _ = _discover_raw_cache.pop(k)
+            _discover_raw_cache_bytes -= len(old_raw)
+        if key in _discover_raw_cache:
+            _, old_raw, _ = _discover_raw_cache.pop(key)
+            _discover_raw_cache_bytes -= len(old_raw)
+        while _discover_raw_cache and (
+            len(_discover_raw_cache) >= _DISCOVER_RAW_CACHE_MAX_ENTRIES
+            or _discover_raw_cache_bytes + len(raw) > _DISCOVER_RAW_CACHE_MAX_TOTAL_BYTES
+        ):
+            _, (_, old_raw, _) = _discover_raw_cache.popitem(last=False)
+            _discover_raw_cache_bytes -= len(old_raw)
+        _discover_raw_cache[key] = (now, raw, fname)
+        _discover_raw_cache_bytes += len(raw)
+        if _discover_raw_cache_bytes < 0:
+            _discover_raw_cache_bytes = sum(len(r) for _, r, _ in _discover_raw_cache.values())
+
+
+def _fetch_discover_media(data_dir: Path, url: str, divoom_id: str) -> tuple[bytes, str, str]:
+    if divoom_id:
+        if not _DIVOOM_ID_RE.fullmatch(divoom_id):
+            raise ValueError("Некорректный ID Divoom")
+        cache_key = f"divoom:{divoom_id}"
+        cached = _discover_cache_get(cache_key)
+        if cached is not None:
+            raw, fname = cached
+            return raw, fname, cache_key
+        try:
+            raw_obj = discover_providers.fetch_divoom_gif_bytes(data_dir, divoom_id)
+        except ValueError:
+            raise
+        except Exception as exc:
+            log.warning("Divoom GIF fetch failed for %s: %s", divoom_id, exc)
+            raise _DiscoverUpstreamError("Не удалось загрузить GIF из Divoom") from exc
+        if not isinstance(raw_obj, (bytes, bytearray)) or not raw_obj:
+            raise _DiscoverUpstreamError("Не удалось загрузить GIF из Divoom")
+        raw = bytes(raw_obj)
+        fname = f"divoom_{divoom_id}.gif"
+        source_key = cache_key
+    else:
+        cache_key = f"url:{url}"
+        cached = _discover_cache_get(cache_key)
+        if cached is not None:
+            raw, fname = cached
+            return raw, fname, ""
+        raw, fname = _fetch_public_media(url, MAX_UPLOAD_BYTES, ALLOWED_DISCOVER_HOSTS)
+        source_key = ""
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise ValueError("Файл по ссылке превышает 8 МБ")
+    if not (raw[:6] in (b"GIF87a", b"GIF89a") or raw[:8] == b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Файл по ссылке не является GIF или PNG")
+    _discover_cache_put(cache_key, raw, fname)
+    return raw, fname, source_key
+
+
 def _autostart_enabled() -> bool:
     if os.name != "nt":
         return False
@@ -959,6 +1109,40 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             },
         )
 
+    async def api_discover_surprise(req: Request):
+        raw_exclude = req.query_params.get("exclude", "")
+        exclude_ids = [s.strip() for s in raw_exclude.split(",") if s.strip()][:20]
+        item = discover.pick_random_featured(exclude_ids)
+        return JSONResponse({"item": item})
+
+    async def api_discover_preview(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        body = await _json_dict(req)
+        if body is None:
+            return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
+        url = str(body.get("url", "")).strip()
+        divoom_raw = body.get("divoom_id")
+        divoom_id = "" if divoom_raw is None else str(divoom_raw).strip()
+        title = str(body.get("title", "")).strip()[:40]
+        try:
+            opts = _parse_media_opts(body.get)
+            raw, fname, _ = await asyncio.to_thread(
+                _fetch_discover_media, ctrl.data_dir, url, divoom_id
+            )
+            ext = ".gif" if raw[:6] in (b"GIF87a", b"GIF89a") else ".png"
+            safe_fname = (
+                f"{title}{ext}"
+                if title
+                else (fname if fname.lower().endswith(ext) else f"{Path(fname).stem or 'discover'}{ext}")
+            )
+            preview = await asyncio.to_thread(preview_upload_to_16x16, raw, safe_fname, **opts)
+            return JSONResponse(preview)
+        except _DiscoverUpstreamError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     async def api_discover_install(req: Request):
         if not _check_origin(req, require_csrf=True):
             return JSONResponse({"error": "Forbidden"}, status_code=403)
@@ -972,33 +1156,23 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         source_key = str(body.get("source_key", "")).strip()[:120]
         play = bool(body.get("play", True))
         try:
-            if divoom_id:
-                if not _DIVOOM_ID_RE.fullmatch(divoom_id):
-                    raise ValueError("Некорректный ID Divoom")
-                try:
-                    raw = await asyncio.to_thread(
-                        discover_providers.fetch_divoom_gif_bytes, ctrl.data_dir, divoom_id
-                    )
-                except ValueError:
-                    raise
-                except Exception as exc:
-                    log.warning("Divoom GIF fetch failed for %s: %s", divoom_id, exc)
-                    return JSONResponse({"error": "Не удалось загрузить GIF из Divoom"}, status_code=502)
-                fname = f"divoom_{divoom_id}.gif"
-                if not source_key:
-                    source_key = f"divoom:{divoom_id}"
-            else:
-                raw, fname = await asyncio.to_thread(
-                    _fetch_public_media, url, MAX_UPLOAD_BYTES, ALLOWED_DISCOVER_HOSTS
-                )
-            if len(raw) > MAX_UPLOAD_BYTES:
-                raise ValueError("Файл по ссылке превышает 8 МБ")
-            if not (raw[:6] in (b"GIF87a", b"GIF89a") or raw[:8] == b"\x89PNG\r\n\x1a\n"):
-                raise ValueError("Файл по ссылке не является GIF или PNG")
+            opts = _parse_media_opts(body.get)
+            replace = bool(body.get("replace", False)) or bool(opts)
+            raw, fname, fetched_source_key = await asyncio.to_thread(
+                _fetch_discover_media, ctrl.data_dir, url, divoom_id
+            )
+            if not source_key:
+                source_key = fetched_source_key
             ext = ".gif" if raw[:6] in (b"GIF87a", b"GIF89a") else ".png"
-            safe_fname = f"{title}{ext}" if title else fname
+            safe_fname = (
+                f"{title}{ext}"
+                if title
+                else (fname if fname.lower().endswith(ext) else f"{Path(fname).stem or 'discover'}{ext}")
+            )
             async with ctrl._media_lock:
-                entry = await asyncio.to_thread(ctrl.library.add, raw, safe_fname, source_key)
+                entry = await asyncio.to_thread(
+                    ctrl.library.add, raw, safe_fname, source_key, replace=replace, **opts
+                )
             sent = await ctrl.apply_media(entry["id"]) if play else False
             return JSONResponse({
                 "ok": True,
@@ -1007,6 +1181,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 "ble_connected": ctrl.ble.connected,
                 "superseded": getattr(ctrl.ble, "_last_anim_superseded", False),
             })
+        except _DiscoverUpstreamError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -1103,11 +1279,18 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 mins = max(0, min(59, int(body.get("minutes", 25))))
                 on = bool(body.get("on", True))
                 sent = await ctrl.ble.send_command(*protocol.build_countdown(mins, 0, on))
+            elif action == "screen_on" or (action == "screen_off" and ctrl.settings.active_mode == "off"):
+                sent = await ctrl.restore_after_screen_off()
+                return JSONResponse({"ok": True, "sent": sent, "screen_off": False})
             elif action == "screen_off":
                 ctrl._suppress_now_playing_on_manual()
+                if ctrl.settings.active_mode != "off":
+                    ctrl.settings.pre_off_mode = ctrl.settings.active_mode
+                    ctrl.settings.pre_off_id = ctrl.settings.active_id
                 ctrl.settings.active_mode = "off"
                 save_settings(ctrl.settings_path, ctrl.settings)
                 sent = await ctrl.ble.send_command(*protocol.build_screen_off(ctrl.settings.brightness))
+                return JSONResponse({"ok": True, "sent": sent, "screen_off": True})
             elif action == "reconnect":
                 ctrl._reset_restore_breaker()
                 await ctrl.ble.trigger_reconnect()
@@ -1550,6 +1733,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         Route("/api/now_playing", api_now_playing, methods=["GET"]),
         Route("/api/now_playing/toggle", api_now_playing_toggle, methods=["POST"]),
         Route("/api/discover", api_discover, methods=["GET"]),
+        Route("/api/discover/surprise", api_discover_surprise, methods=["GET"]),
+        Route("/api/discover/preview", api_discover_preview, methods=["POST"]),
         Route("/api/discover/divoom_gif/{gallery_id}", api_discover_divoom_gif, methods=["GET"]),
         Route("/api/discover/install", api_discover_install, methods=["POST"]),
         Route("/api/theme", api_apply_theme, methods=["POST"]),

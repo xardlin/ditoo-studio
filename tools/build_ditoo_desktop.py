@@ -113,12 +113,29 @@ def _copy_runtime(dest_rt: Path) -> None:
     # Isolated smoke test on bundled runtime (must not leak user/system site-packages)
     norm_rt = os.path.normcase(str(dest_rt.resolve()))
     probe = (
-        "import os, sys, bleak, starlette, uvicorn, PIL, nacl; "
-        f"rt = {norm_rt!r}; "
-        "bad = [m.__name__ + ':' + str(getattr(m, '__file__', '')) for m in (bleak, starlette, uvicorn, PIL, nacl) "
-        "if not os.path.normcase(os.path.abspath(m.__file__)).startswith(rt)]; "
-        "assert not bad, 'Leaked imports outside bundled runtime: ' + ', '.join(bad); "
-        "print('RT_OK')"
+        "import os, sys, bleak, starlette, uvicorn, PIL, nacl\n"
+        f"rt = {norm_rt!r}.rstrip(os.sep)\n"
+        "rt_prefix = rt + os.sep\n"
+        "mods = [bleak, starlette, uvicorn, PIL, nacl]\n"
+        "if sys.platform == 'win32':\n"
+        "    import winrt.windows.media.control as _wmc\n"
+        "    mods.append(_wmc)\n"
+        "def _mod_paths(m):\n"
+        "    f = getattr(m, '__file__', None)\n"
+        "    if f:\n"
+        "        return [f]\n"
+        "    locs = getattr(getattr(m, '__spec__', None), 'submodule_search_locations', None)\n"
+        "    return list(locs) if locs else []\n"
+        "bad = []\n"
+        "for m in mods:\n"
+        "    paths = _mod_paths(m)\n"
+        "    if not paths or any(\n"
+        "        not (os.path.normcase(os.path.abspath(p)) == rt or os.path.normcase(os.path.abspath(p)).startswith(rt_prefix))\n"
+        "        for p in paths\n"
+        "    ):\n"
+        "        bad.append(m.__name__ + ':' + str(paths))\n"
+        "assert not bad, 'Leaked imports outside bundled runtime: ' + ', '.join(bad)\n"
+        "print('RT_OK')\n"
     )
     chk = subprocess.run(
         [str(rt_py), "-I", "-X", "utf8", "-c", probe],
@@ -129,6 +146,22 @@ def _copy_runtime(dest_rt: Path) -> None:
     )
     if chk.returncode != 0 or "RT_OK" not in chk.stdout:
         raise SystemExit(f"Bundled runtime import check failed:\n{chk.stdout}\n{chk.stderr}")
+    # Second smoke test: verify app's discover_providers imports cleanly using only bundled runtime (no network)
+    dp_probe = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(APP_DIR.resolve())!r})\n"
+        "import discover_providers\n"
+        "print('DP_OK')\n"
+    )
+    chk_dp = subprocess.run(
+        [str(rt_py), "-I", "-X", "utf8", "-c", dp_probe],
+        cwd=str(dest_rt),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if chk_dp.returncode != 0 or "DP_OK" not in chk_dp.stdout:
+        raise SystemExit(f"Bundled runtime discover_providers import check failed:\n{chk_dp.stdout}\n{chk_dp.stderr}")
 
 
 def _numeric_asm_version(version: str) -> str:

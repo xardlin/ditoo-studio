@@ -876,3 +876,183 @@ def test_apply_media_rollback_on_connected_ble_failure(tmp_path: Path, monkeypat
     assert ctrl.settings.active_mode == "theme"
     assert ctrl.settings.active_id == "sakura"
     assert ctrl.current_delay_ms == max(40, int(entry["avg_ms"]))
+
+
+def test_media_library_add_replace_preserves_id_and_playlist(tmp_path: Path):
+    lib = media_import.MediaLibrary(tmp_path)
+    gif = _make_gif_bytes([(255, 0, 0), (0, 255, 0)], duration=200)
+    gif_new = _make_gif_bytes([(0, 0, 255), (255, 255, 0)], duration=200)
+    e1 = lib.add(gif, "orig.gif", source_key="divoom:777", speed=1.0)
+    eid = e1["id"]
+    lib.set_playlist(eid, False)
+    d16_path = lib.items_dir / f"{eid}.d16"
+    prev_path = lib.items_dir / f"{eid}.preview.json"
+    orig_d16 = d16_path.read_bytes()
+    orig_prev = prev_path.read_text(encoding="utf-8")
+
+    # replace=False returns cached entry unchanged
+    e_cached = lib.add(gif_new, "ignored.gif", source_key="divoom:777", speed=2.0, replace=False)
+    assert e_cached["id"] == eid
+    assert e_cached["in_playlist"] is False
+    assert e_cached["delays_ms"] == [200, 200]
+    assert d16_path.read_bytes() == orig_d16
+    assert prev_path.read_text(encoding="utf-8") == orig_prev
+
+    # replace=True updates .d16 and .preview.json atomically preserving id & in_playlist
+    e_rep = lib.add(gif_new, "updated.gif", source_key="divoom:777", speed=2.0, replace=True)
+    assert e_rep["id"] == eid
+    assert e_rep["in_playlist"] is False
+    assert e_rep["name"] == "updated"
+    assert e_rep["delays_ms"] == [100, 100]
+    assert d16_path.read_bytes() != orig_d16
+    assert prev_path.read_text(encoding="utf-8") != orig_prev
+    assert not list(lib.items_dir.glob("*.tmp"))
+
+    # Empty or unmatched source_key with replace=True creates a new item
+    e_empty = lib.add(gif, "new_empty.gif", source_key="", replace=True)
+    e_unmatched = lib.add(gif, "new_other.gif", source_key="divoom:888", replace=True)
+    assert len({eid, e_empty["id"], e_unmatched["id"]}) == 3
+
+
+def test_media_library_add_replace_rollback_on_save_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    lib = media_import.MediaLibrary(tmp_path)
+    gif_orig = _make_gif_bytes([(255, 0, 0), (0, 255, 0)], duration=200)
+    gif_new = _make_gif_bytes([(0, 0, 255), (255, 255, 0)], duration=120)
+    entry = lib.add(gif_orig, "orig.gif", source_key="divoom:999", speed=1.0)
+    eid = entry["id"]
+    lib.set_playlist(eid, False)
+    d16_path = lib.items_dir / f"{eid}.d16"
+    prev_path = lib.items_dir / f"{eid}.preview.json"
+    old_meta = dict(lib._items[eid])
+    old_d16 = d16_path.read_bytes()
+    old_prev = prev_path.read_bytes()
+
+    def _fail_save():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lib, "_save", _fail_save)
+    with pytest.raises(OSError, match="disk full"):
+        lib.add(gif_new, "broken.gif", source_key="divoom:999", speed=2.0, replace=True)
+
+    assert d16_path.read_bytes() == old_d16
+    assert prev_path.read_bytes() == old_prev
+    assert lib._items[eid] == old_meta
+    assert not list(lib.items_dir.glob("*.tmp"))
+
+
+def test_deploy_local_parse_tasklist_and_sync_requirements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import hashlib
+    import subprocess
+    deploy_path = STUDIO_DIR / "tools" / "deploy_local.py"
+    spec = importlib.util.spec_from_file_location("deploy_local", deploy_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # _parse_tasklist_pids CSV parsing (case-insensitive) and empty case
+    csv_out = '"DitooStudio.exe","1234","Console","1","45,120 K"\n"ditoostudio.exe","5678","Console","1","12,000 K"\n"other.exe","9999","Console","1","1,000 K"\n'
+    assert mod._parse_tasklist_pids(csv_out, "DitooStudio.exe") == ["1234", "5678"]
+    assert mod._parse_tasklist_pids("INFO: No tasks are running.", "DitooStudio.exe") == []
+
+    # sync_requirements skips when .req_sha256 matches, writes only after success
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir()
+    rt_py = rt_dir / "python.exe"
+    rt_py.write_bytes(b"")
+    req_path = tmp_path / "requirements.txt"
+    req_path.write_text("pytest==8.0.0\n", encoding="utf-8")
+    expected_sha = hashlib.sha256(req_path.read_bytes()).hexdigest()
+    stamp_path = rt_dir / ".req_sha256"
+
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: "uv")
+    calls: list[list[str]] = []
+
+    def _fail_run(cmd, **_kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+
+    monkeypatch.setattr(mod.subprocess, "run", _fail_run)
+    with pytest.raises(SystemExit):
+        mod.sync_requirements(rt_py, req_path)
+    assert len(calls) == 1
+    assert not stamp_path.exists()
+
+    def _ok_run(cmd, **_kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(mod.subprocess, "run", _ok_run)
+    mod.sync_requirements(rt_py, req_path)
+    assert len(calls) == 2
+    assert stamp_path.read_text(encoding="utf-8").strip() == expected_sha
+
+    # Matching sha skips uv pip install entirely
+    mod.sync_requirements(rt_py, req_path)
+    assert len(calls) == 2
+
+
+def test_screen_off_toggle_saves_and_restores_previous_mode(tmp_path: Path):
+    ctrl = server.StudioController(data_dir=tmp_path, enable_ble=False)
+    sent_cmds: list[tuple[int, bytes]] = []
+    sent_frames: list[tuple[str, int]] = []
+
+    class _FakeBle:
+        connected = True
+        _last_anim_superseded = False
+
+        async def send_command(self, op: int, payload: bytes) -> bool:
+            sent_cmds.append((op, payload))
+            return True
+
+        async def send_animation(self, _anim: bytes) -> bool:
+            sent_frames.append(("anim", len(_anim)))
+            return True
+
+        async def send_still(self, _rgb: bytes) -> bool:
+            sent_frames.append(("still", len(_rgb)))
+            return True
+
+    ctrl.ble = _FakeBle()  # type: ignore[assignment]
+    ctrl.settings.active_mode = "theme"
+    ctrl.settings.active_id = "sakura"
+    ctrl.settings.auto_brightness = False
+    ctrl.settings.brightness = 65
+
+    app = server.create_app(ctrl)
+    with TestClient(app) as client:
+        headers = _csrf_headers(client)
+
+        # 1st click: turns screen off and remembers theme/sakura
+        r1 = client.post("/api/controls", json={"action": "screen_off"}, headers=headers)
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1 == {"ok": True, "sent": True, "screen_off": True}
+        assert ctrl.settings.active_mode == "off"
+        assert ctrl.settings.pre_off_mode == "theme"
+        assert ctrl.settings.pre_off_id == "sakura"
+        assert sent_cmds[-1][0] == protocol.OP_SET_BOX_MODE
+
+        # 2nd click: turns screen back on, restores brightness + sakura theme
+        sent_cmds.clear()
+        sent_frames.clear()
+        r2 = client.post("/api/controls", json={"action": "screen_off"}, headers=headers)
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2 == {"ok": True, "sent": True, "screen_off": False}
+        assert ctrl.settings.active_mode == "theme"
+        assert ctrl.settings.active_id == "sakura"
+        assert any(op == protocol.OP_SET_BRIGHTNESS for op, _ in sent_cmds)
+        assert sent_frames, "Expected theme frame to be pushed on screen_on"
+
+        # Fallback to clock when pre_off_mode was empty/off/keep
+        ctrl.settings.active_mode = "off"
+        ctrl.settings.pre_off_mode = "keep"
+        ctrl.settings.pre_off_id = ""
+        sent_cmds.clear()
+        sent_frames.clear()
+        r3 = client.post("/api/controls", json={"action": "screen_off"}, headers=headers)
+        assert r3.status_code == 200
+        assert r3.json() == {"ok": True, "sent": True, "screen_off": False}
+        assert ctrl.settings.active_mode == "clock"
+        assert sent_frames, "Expected clock frame fallback on screen_on"
+

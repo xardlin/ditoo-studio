@@ -691,16 +691,18 @@ def search_lametric(
             animated = entry.get("type") == 1
             if eff_anim and not animated:
                 continue
-            thumb_url = (
-                f"{LAMETRIC_THUMB_BASE}/{iid}.gif"
-                if animated
-                else f"{LAMETRIC_THUMB_BASE}/{iid}_icon_thumb.png"
-            )
+            if animated:
+                clean_url = f"{LAMETRIC_THUMB_BASE}/{iid}.gif"
+                thumb_url = f"{LAMETRIC_THUMB_BASE}/{iid}_icon_thumb.gif"
+            else:
+                clean_url = f"{LAMETRIC_THUMB_BASE}/{iid}_icon_thumb.png"
+                thumb_url = clean_url
             cat_str = str(entry.get("category") or eff_cat).strip()
             items.append({
                 "id": f"lametric:{iid}",
                 "title": str(entry.get("name") or f"LaMetric #{iid}").strip()[:80],
-                "url": thumb_url,
+                "url": clean_url,
+                "thumb_url": thumb_url,
                 "category": cat_str,
                 "source": "lametric",
                 "tags": [cat_str.lower()] if cat_str else [],
