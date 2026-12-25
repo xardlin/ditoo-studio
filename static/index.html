@@ -83,6 +83,93 @@
           <button class="btn btn-soft" data-timer="25">🍅 25 мин</button>
           <button class="btn btn-ghost" data-timer="0">Стоп</button>
         </div>
+
+        <hr />
+        <div class="np-head">
+          <h2>Сейчас играет (Windows)</h2>
+          <span id="npStatus" class="np-status">Пауза / ожидание</span>
+        </div>
+        <div class="np-controls">
+          <label class="toggle-row np-toggle">
+            <input id="npToggle" type="checkbox" />
+            <span>Показывать на колонке</span>
+          </label>
+          <label class="toggle-row np-opt">
+            <input id="npCover" type="checkbox" checked />
+            <span>Обложка</span>
+          </label>
+          <label class="toggle-row np-opt">
+            <input id="npText" type="checkbox" checked />
+            <span>Бегущий текст</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel scenes-panel">
+      <div class="sec-head">
+        <div class="scenes-title-row">
+          <h2>Режим дня (авто-сцены)</h2>
+          <span id="timeSlotBadge" class="slot-badge" hidden>День</span>
+        </div>
+        <label class="toggle-row compact-toggle">
+          <input id="autoScenesToggle" type="checkbox" />
+          <span>Включить расписание</span>
+        </label>
+      </div>
+      <div class="scenes-grid">
+        <div class="scene-row" data-slot="morning">
+          <span class="scene-label">🌅 Утро</span>
+          <label class="scene-hour"><span>с</span><input id="morningStart" type="number" min="0" max="23" value="7" aria-label="Час начала утра" /><span>ч</span></label>
+          <select id="morningMode" class="studio-sel scene-mode" aria-label="Режим утром">
+            <option value="clock">Часы + °C</option>
+            <option value="weather">По погоде</option>
+            <option value="theme">Выбранная тема</option>
+            <option value="favorites_mix">Микс избранного</option>
+            <option value="theme_mix">Микс всех тем</option>
+            <option value="off">Экран выкл</option>
+          </select>
+          <select id="morningTheme" class="studio-sel scene-theme" aria-label="Тема утром" hidden></select>
+        </div>
+        <div class="scene-row" data-slot="day">
+          <span class="scene-label">☀️ День</span>
+          <label class="scene-hour"><span>с</span><input id="dayStart" type="number" min="0" max="23" value="10" aria-label="Час начала дня" /><span>ч</span></label>
+          <select id="dayMode" class="studio-sel scene-mode" aria-label="Режим днём">
+            <option value="clock">Часы + °C</option>
+            <option value="weather">По погоде</option>
+            <option value="theme">Выбранная тема</option>
+            <option value="favorites_mix">Микс избранного</option>
+            <option value="theme_mix">Микс всех тем</option>
+            <option value="off">Экран выкл</option>
+          </select>
+          <select id="dayTheme" class="studio-sel scene-theme" aria-label="Тема днём" hidden></select>
+        </div>
+        <div class="scene-row" data-slot="evening">
+          <span class="scene-label">🌇 Вечер</span>
+          <label class="scene-hour"><span>с</span><input id="eveningStart" type="number" min="0" max="23" value="19" aria-label="Час начала вечера" /><span>ч</span></label>
+          <select id="eveningMode" class="studio-sel scene-mode" aria-label="Режим вечером">
+            <option value="clock">Часы + °C</option>
+            <option value="weather">По погоде</option>
+            <option value="theme">Выбранная тема</option>
+            <option value="favorites_mix">Микс избранного</option>
+            <option value="theme_mix">Микс всех тем</option>
+            <option value="off">Экран выкл</option>
+          </select>
+          <select id="eveningTheme" class="studio-sel scene-theme" aria-label="Тема вечером" hidden></select>
+        </div>
+        <div class="scene-row" data-slot="night">
+          <span class="scene-label">🌙 Ночь</span>
+          <label class="scene-hour"><span>с</span><input id="nightStart" type="number" min="0" max="23" value="23" aria-label="Час начала ночи" /><span>ч</span></label>
+          <select id="nightMode" class="studio-sel scene-mode" aria-label="Режим ночью">
+            <option value="clock">Часы + °C</option>
+            <option value="weather">По погоде</option>
+            <option value="theme">Выбранная тема</option>
+            <option value="favorites_mix">Микс избранного</option>
+            <option value="theme_mix">Микс всех тем</option>
+            <option value="off">Экран выкл</option>
+          </select>
+          <select id="nightTheme" class="studio-sel scene-theme" aria-label="Тема ночью" hidden></select>
+        </div>
       </div>
     </section>
 
@@ -114,16 +201,37 @@
 
     <section class="panel discover-panel">
       <div class="sec-head">
-        <h2>🌐 Найти новые темы (880+ живых GIF)</h2>
+        <h2>🌐 Найти новые темы</h2>
         <span id="discoverStatus" class="discover-status" aria-live="polite">Загрузка каталога…</span>
+      </div>
+      <div id="discoverSources" class="tab-row discover-sources" role="group" aria-label="Источники каталога GIF">
+        <button type="button" class="tab-btn active" data-dsource="all" aria-pressed="true">✨ Подборка</button>
+        <button type="button" class="tab-btn" data-dsource="divoom" aria-pressed="false">🟦 Divoom 16×16</button>
+        <button type="button" class="tab-btn" data-dsource="pixel-frames" aria-pressed="false">🎨 Pixel Frames</button>
+        <button type="button" class="tab-btn" data-dsource="lametric" aria-pressed="false">⚡ LaMetric</button>
+        <button type="button" class="tab-btn" data-dsource="noto" aria-pressed="false">😊 Noto</button>
       </div>
       <div class="input-row wrap discover-search-row">
         <label class="visually-hidden" for="discoverSearch">Поиск новых тем и GIF</label>
-        <input id="discoverSearch" class="search-input" type="search" placeholder="котики, любовь, сейлор, магия, клубника…" autocomplete="off" />
+        <input id="discoverSearch" class="search-input" type="search" placeholder="неон, космос, медуза, лоуфай, аквариум, уют…" autocomplete="off" />
         <button id="discoverBtn" type="button" class="btn btn-accent">Найти</button>
       </div>
+      <div id="discoverControls" class="discover-controls" hidden>
+        <select id="discoverSort" class="studio-sel" aria-label="Сортировка" hidden>
+          <option value="popular">Популярные</option>
+          <option value="latest">Новые</option>
+        </select>
+        <label id="discoverAnimWrap" class="discover-toggle" hidden>
+          <input id="discoverAnimOnly" type="checkbox" checked />
+          <span>Только анимации</span>
+        </label>
+      </div>
       <div id="discoverCats" class="tab-row discover-cats" role="group" aria-label="Категории каталога GIF">
-        <button type="button" class="tab-btn active" data-dcat="all" aria-pressed="true">Все</button>
+        <button type="button" class="tab-btn active" data-dcat="all" aria-pressed="true">✨ Подборка</button>
+        <button type="button" class="tab-btn" data-dcat="neon" aria-pressed="false">🌀 Неон и вайб</button>
+        <button type="button" class="tab-btn" data-dcat="space" aria-pressed="false">🌌 Космос</button>
+        <button type="button" class="tab-btn" data-dcat="cozy" aria-pressed="false">🕯️ Уют</button>
+        <button type="button" class="tab-btn" data-dcat="retro" aria-pressed="false">👾 Пиксель и игры</button>
         <button type="button" class="tab-btn" data-dcat="glam" aria-pressed="false">👑 Гламур</button>
         <button type="button" class="tab-btn" data-dcat="magic" aria-pressed="false">✨ Магия</button>
         <button type="button" class="tab-btn" data-dcat="love" aria-pressed="false">💖 Любовь</button>
@@ -138,10 +246,10 @@
         <button id="discoverMoreBtn" type="button" class="btn btn-soft" hidden>Показать ещё</button>
       </div>
       <p class="discover-tip">
-        Совет: можно также искать пиксель-арт на
+        Каталоги: Divoom Cloud, Pixel Frames, LaMetric, Noto. Можно искать также на
         <a href="https://opengameart.org/" target="_blank" rel="noopener noreferrer">OpenGameArt</a> и
         <a href="https://lospec.com/" target="_blank" rel="noopener noreferrer">Lospec</a> —
-        перетащите GIF или вставьте любую <code>https://</code> ссылку ниже.
+        перетащите GIF или вставьте <code>https://</code> ссылку ниже.
       </p>
     </section>
 
@@ -203,9 +311,34 @@
       </label>
       <div class="input-row wrap" style="margin-bottom:12px">
         <input id="urlMediaInput" type="text" placeholder="https://… ссылка на GIF или PNG" />
-        <button id="urlMediaBtn" class="btn btn-soft">🌐 Загрузить по ссылке</button>
+        <button id="urlMediaBtn" type="button" class="btn btn-soft">🌐 Загрузить по ссылке</button>
+        <button id="photoPixelBtn" type="button" class="btn btn-soft">📸 Фото → пиксель-арт</button>
       </div>
       <div id="mediaGrid" class="media-grid"></div>
+    </section>
+
+    <section class="panel dates-panel">
+      <div class="sec-head">
+        <div class="scenes-title-row">
+          <h2>Особые даты и сюрприз дня</h2>
+          <span id="specialTodayBadge" class="slot-badge slot-badge-special" hidden></span>
+        </div>
+        <button id="warmTodayBtn" type="button" class="btn btn-accent">✨ Тёплая тема дня</button>
+      </div>
+      <label class="toggle-row compact-toggle" style="margin-bottom:10px">
+        <input id="specialDatesToggle" type="checkbox" checked />
+        <span>Автоматически поздравлять в особые даты</span>
+      </label>
+      <div id="datesList" class="dates-list"></div>
+      <form id="dateAddForm" class="date-add-form">
+        <input id="dateMmdd" type="text" maxlength="5" placeholder="03-08" aria-label="Дата в формате ММ-ДД" />
+        <input id="dateTitle" type="text" maxlength="48" placeholder="Название события" aria-label="Название события" />
+        <input id="dateGreeting" type="text" maxlength="48" placeholder="Поздравление на экран" aria-label="Текст поздравления" />
+        <select id="dateTheme" class="studio-sel" aria-label="Тема для даты">
+          <option value="">Любая тёплая тема</option>
+        </select>
+        <button id="dateAddBtn" type="submit" class="btn btn-soft">+ Добавить</button>
+      </form>
     </section>
 
     <section class="panel">
@@ -261,6 +394,7 @@
         <button id="checkUpdateBtn" class="btn btn-soft">🔄 Проверить обновления</button>
         <button id="copyDiagBtn" class="btn btn-soft">📋 Скопировать диагностику</button>
         <button id="downloadDiagBtn" class="btn btn-ghost">💾 Скачать отчёт</button>
+        <button id="openOnboardingBtn" type="button" class="btn btn-ghost">✨ Мастер</button>
         <a class="btn btn-accent" style="text-decoration:none" href="https://t.me/Divolesyabot" target="_blank" rel="noopener">💬 Написать в бот</a>
       </div>
       <label class="toggle-row" style="margin-top:12px">
@@ -268,6 +402,89 @@
         <span>🚀 Автозапуск вместе с Windows (тихо в фоне)</span>
       </label>
     </section>
+
+    <dialog id="mediaPreviewDialog" class="studio-dialog" closedby="any" aria-labelledby="mediaPreviewTitle">
+      <div class="dialog-head">
+        <h2 id="mediaPreviewTitle">Предпросмотр 16×16</h2>
+        <form method="dialog"><button type="submit" value="cancel" class="btn btn-ghost dialog-close" aria-label="Закрыть">✕</button></form>
+      </div>
+      <div class="mp-layout">
+        <div class="mp-stage">
+          <div class="monitor-bezel mp-bezel">
+            <canvas id="mpCanvas" width="224" height="224"></canvas>
+          </div>
+          <div id="mpMeta" class="mp-meta">Подготовка превью…</div>
+        </div>
+        <div class="mp-controls">
+          <div class="slider-row">
+            <label for="mpSpeed">Скорость</label>
+            <input id="mpSpeed" type="range" min="0.5" max="2" step="0.1" value="1" />
+            <span id="mpSpeedVal" class="mono">1.0×</span>
+          </div>
+          <label class="field-row">
+            <span>Фон</span>
+            <select id="mpBg" class="studio-sel">
+              <option value="black">Чёрный</option>
+              <option value="white">Белый</option>
+            </select>
+          </label>
+          <label class="field-row">
+            <span>Кадрирование</span>
+            <select id="mpFit" class="studio-sel">
+              <option value="contain">Вписать целиком</option>
+              <option value="cover">Заполнить</option>
+            </select>
+          </label>
+          <label class="toggle-row">
+            <input id="mpDither" type="checkbox" />
+            <span>Фото → пиксель-арт (дизеринг)</span>
+          </label>
+        </div>
+      </div>
+      <div id="mpError" class="dialog-error" hidden></div>
+      <form method="dialog" class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-ghost">Отмена</button>
+        <button id="mpSaveBtn" type="button" class="btn btn-soft">💾 Сохранить</button>
+        <button id="mpSavePlayBtn" type="button" class="btn btn-accent" autofocus>▶ Сохранить и показать</button>
+      </form>
+    </dialog>
+
+    <dialog id="onboardingDialog" class="studio-dialog ob-dialog" aria-labelledby="onboardingTitle">
+      <div class="dialog-head">
+        <div class="ob-head-title">
+          <h2 id="onboardingTitle">Добро пожаловать в Ditoo Studio</h2>
+          <span id="obStepIndicator" class="ver-badge">1 / 3</span>
+        </div>
+        <form method="dialog"><button type="submit" value="close" class="btn btn-ghost dialog-close" aria-label="Закрыть">✕</button></form>
+      </div>
+      <div id="obStep1" class="ob-step">
+        <h3>1. Включи колонку</h3>
+        <div class="ob-ble-card">
+          <span id="obBleDot" class="ob-dot"></span>
+          <span id="obBleText">Ищу колонку…</span>
+        </div>
+        <p class="ob-tip">Убедись, что Ditoo включена рядом с компьютером. Если колонка не находится — проверь USB Bluetooth-свисток и подожди пару секунд.</p>
+        <button id="obReconnectBtn" type="button" class="btn btn-soft">🔄 Проверить связь</button>
+      </div>
+      <div id="obStep2" class="ob-step" hidden>
+        <h3>2. Запускать вместе с Windows?</h3>
+        <p class="ob-tip">Приложение может тихо запускаться в трее и само включать твои сцены, погоду и особые даты.</p>
+        <label class="toggle-row ob-check">
+          <input id="obAutostart" type="checkbox" />
+          <span>Запускать вместе с Windows (тихо в фоне)</span>
+        </label>
+      </div>
+      <div id="obStep3" class="ob-step" hidden>
+        <h3>3. Выбери любимую тему</h3>
+        <p class="ob-tip">Нажми на любую карточку — она сразу появится на экране колонки!</p>
+        <div id="obThemesGrid" class="ob-themes-grid"></div>
+      </div>
+      <div class="dialog-actions">
+        <button id="obBackBtn" type="button" class="btn btn-ghost" hidden>← Назад</button>
+        <button id="obNextBtn" type="button" class="btn btn-accent">Далее →</button>
+        <button id="obFinishBtn" type="button" class="btn btn-accent" hidden>Готово ✨</button>
+      </div>
+    </dialog>
 
     <footer id="toast" class="toast" role="status" aria-live="polite" hidden></footer>
   </main>

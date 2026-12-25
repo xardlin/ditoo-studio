@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import signal
 import socket
@@ -16,7 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -24,7 +25,7 @@ import uvicorn
 from bleak.exc import BleakError
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -34,10 +35,13 @@ if str(BASE_DIR) not in sys.path:
 
 import diagnostics  # noqa: E402
 import discover  # noqa: E402
+import discover_providers  # noqa: E402
+import now_playing  # noqa: E402
 import protocol  # noqa: E402
+import scenes  # noqa: E402
 import themes  # noqa: E402
 from ble_manager import DitooBleManager  # noqa: E402
-from media_import import MediaLibrary, rgb_to_hex_list  # noqa: E402
+from media_import import MediaLibrary, preview_upload_to_16x16, rgb_to_hex_list  # noqa: E402
 from weather_text import (  # noqa: E402
     WEATHER_CACHE_SEC,
     StudioSettings,
@@ -91,6 +95,8 @@ class StudioController:
         self.settings_path = data_dir / "settings.json"
         self.settings: StudioSettings = load_settings(self.settings_path)
         self.library = MediaLibrary(data_dir, seed_dir=BASE_DIR / "assets" / "gifs")
+        self.dates = scenes.SpecialDatesStore(data_dir)
+        self.now_playing = now_playing.NowPlayingMonitor()
         self.weather = WeatherData(city=self.settings.city)
         self.enable_ble = enable_ble
         self.ble = DitooBleManager(
@@ -102,9 +108,20 @@ class StudioController:
         self._last_clock_min: int = -1
         self._last_brightness: int = -1
         self._playlist_idx: int = 0
+        self._fav_mix_idx: int = 0
         self._last_playlist_ts: float = 0.0
         self._restore_fail_count: int = 0
         self._mix_paused: bool = False
+        self._last_time_slot: str = ""
+        self._last_special_greeting_day: str = ""
+        self._np_active: bool = False
+        self._np_track: now_playing.NowPlayingTrack | None = None
+        self._np_last_key: str = ""
+        self._np_suppressed_key: str = ""
+        self._np_paused_at: float = 0.0
+        self._np_saved_mode: str = ""
+        self._np_saved_id: str = ""
+        self._np_saved_clock_style: str = ""
         self._bg_task: asyncio.Task | None = None
         self._media_lock = asyncio.Lock()
         self._themes_meta: list[dict] = themes.list_themes_meta()
@@ -112,6 +129,12 @@ class StudioController:
     def _reset_restore_breaker(self) -> None:
         self._restore_fail_count = 0
         self._mix_paused = False
+
+    def _suppress_now_playing_on_manual(self) -> None:
+        if self._np_active and self._np_track:
+            self._np_suppressed_key = self._np_track.track_key
+            self._np_active = False
+            self._np_paused_at = 0.0
 
     def _schedule_restore(self) -> None:
         try:
@@ -157,7 +180,7 @@ class StudioController:
         self._last_brightness = br
         await self.refresh_weather(force=False)
         mode = self.settings.active_mode
-        if mode in ("theme", "theme_mix", "media", "playlist", "weather"):
+        if mode in ("theme", "theme_mix", "favorites_mix", "media", "playlist", "weather"):
             if self._restore_fail_count >= 2:
                 self._mix_paused = True
                 log.warning(
@@ -175,6 +198,8 @@ class StudioController:
                 ok = await self.apply_media(self.settings.active_id) if self.settings.active_id else True
             elif mode == "playlist":
                 ok = await self._advance_playlist(force=True)
+            elif mode == "favorites_mix":
+                ok, _ = await self._advance_favorites_mix(force=True)
             else:
                 ok = await self._advance_theme_mix(force=True)
             if ok:
@@ -184,7 +209,7 @@ class StudioController:
                 return
             else:
                 self._restore_fail_count += 1
-                if mode in ("theme_mix", "playlist") or self._restore_fail_count >= 2:
+                if mode in ("theme_mix", "favorites_mix", "playlist") or self._restore_fail_count >= 2:
                     self._mix_paused = True
                 log.warning(
                     "Restore failed for mode=%s (fail_count=%d, mix_paused=%s)",
@@ -229,6 +254,7 @@ class StudioController:
     async def apply_theme(self, theme_id: str) -> bool:
         if theme_id not in themes.THEMES:
             raise ValueError(f"Unknown theme: {theme_id}")
+        self._suppress_now_playing_on_manual()
         _, _, fn = themes.THEMES[theme_id]
         frames = fn()
         self.settings.active_mode = "theme"
@@ -243,6 +269,7 @@ class StudioController:
         now = datetime.now()
         if not force and self.settings.active_mode == "clock" and now.minute == self._last_clock_min:
             return True
+        self._suppress_now_playing_on_manual()
         self.settings.active_mode = "clock"
         self.settings.clock_style = style
         self._last_clock_min = now.minute
@@ -257,6 +284,7 @@ class StudioController:
 
 
     async def apply_weather_scene(self) -> bool:
+        self._suppress_now_playing_on_manual()
         await self.refresh_weather(force=False)
         frames = themes.render_weather_scene(self.weather.code if self.weather.ok else 0)
         self.settings.active_mode = "weather"
@@ -270,17 +298,24 @@ class StudioController:
         anim = self.library.get_anim_bytes(item_id)
         if anim is None:
             raise ValueError("Файл не найден")
+        self._suppress_now_playing_on_manual()
+        prev_mode, prev_id = self.settings.active_mode, self.settings.active_id
         self.settings.active_mode = "media"
         self.settings.active_id = item_id
         save_settings(self.settings_path, self.settings)
         prev = self.library.get_preview(item_id)
+        item_meta = self.library._items.get(item_id) or {}
         self.current_preview = prev[:24] if prev else []
-        self.current_delay_ms = 140
+        self.current_delay_ms = max(40, int(item_meta.get("avg_ms") or 140))
         if not self.ble.connected:
             return False
         sent = await self.ble.send_animation(anim)
         if sent:
             self._reset_restore_breaker()
+        elif not getattr(self.ble, "_last_anim_superseded", False):
+            self.settings.active_mode = prev_mode
+            self.settings.active_id = prev_id
+            save_settings(self.settings_path, self.settings)
         return sent
 
     async def _advance_playlist(self, force: bool = False) -> bool:
@@ -321,6 +356,153 @@ class StudioController:
         _, _, fn = themes.THEMES[tid]
         return await self._push_frames(fn())
 
+    async def _advance_favorites_mix(self, force: bool = False) -> tuple[bool, bool]:
+        now = time.time()
+        interval = max(10, int(self.settings.playlist_interval_sec))
+        favs = [tid for tid in self.settings.favorite_themes if tid in themes.THEMES]
+        used_favorites = bool(favs)
+        if not force and now - self._last_playlist_ts < interval:
+            return True, used_favorites
+        pool = favs if used_favorites else list(themes.THEMES.keys())
+        if not pool:
+            return False, False
+        tid = pool[self._fav_mix_idx % len(pool)]
+        self._fav_mix_idx += 1
+        self._last_playlist_ts = now
+        self.settings.active_id = tid
+        _, _, fn = themes.THEMES[tid]
+        sent = await self._push_frames(fn())
+        return sent, used_favorites
+
+    async def _apply_scene_slot(self, slot: str) -> None:
+        if self._np_active:
+            return
+        if slot == "morning" and self.settings.special_dates_enabled:
+            today_iso = date.today().isoformat()
+            special = self.dates.get_for_today()
+            if special and today_iso != self._last_special_greeting_day:
+                self._last_special_greeting_day = today_iso
+                sp_tid = str(special.get("theme_id", "")).strip()
+                greeting = str(special.get("greeting", "")).strip()
+                if sp_tid and sp_tid in themes.THEMES:
+                    await self.apply_theme(sp_tid)
+                    return
+                if greeting:
+                    frames = render_scrolling_text(greeting, color=(255, 196, 224), bg=(20, 10, 32), speed_ms=95)
+                    await self._push_frames(frames)
+                    return
+        mode = getattr(self.settings, f"{slot}_mode", "clock")
+        tid = getattr(self.settings, f"{slot}_theme_id", "")
+        if mode == "clock":
+            await self.apply_clock(self.settings.clock_style, force=True)
+        elif mode == "weather":
+            await self.apply_weather_scene()
+        elif mode == "theme":
+            if tid in themes.THEMES:
+                await self.apply_theme(tid)
+        elif mode == "favorites_mix":
+            self.settings.active_mode = "favorites_mix"
+            save_settings(self.settings_path, self.settings)
+            sent, _ = await self._advance_favorites_mix(force=True)
+            if sent:
+                self._reset_restore_breaker()
+        elif mode == "theme_mix":
+            self.settings.active_mode = "theme_mix"
+            save_settings(self.settings_path, self.settings)
+            sent = await self._advance_theme_mix(force=True)
+            if sent:
+                self._reset_restore_breaker()
+        elif mode == "off":
+            self.settings.active_mode = "off"
+            save_settings(self.settings_path, self.settings)
+            await self.ble.send_command(*protocol.build_screen_off(self.settings.brightness))
+
+    async def _restore_saved_after_np(self) -> None:
+        saved_mode = self._np_saved_mode
+        saved_id = self._np_saved_id
+        saved_clock_style = self._np_saved_clock_style
+        self._np_active = False
+        self._np_paused_at = 0.0
+        self._np_last_key = ""
+        if not self.ble.connected or self.settings.active_mode == "off":
+            return
+        if saved_mode == "theme":
+            if saved_id in themes.THEMES:
+                await self.apply_theme(saved_id)
+        elif saved_mode == "favorites_mix":
+            self.settings.active_mode = "favorites_mix"
+            save_settings(self.settings_path, self.settings)
+            await self._advance_favorites_mix(force=True)
+        elif saved_mode == "theme_mix":
+            self.settings.active_mode = "theme_mix"
+            save_settings(self.settings_path, self.settings)
+            await self._advance_theme_mix(force=True)
+        elif saved_mode == "clock":
+            await self.apply_clock(saved_clock_style or self.settings.clock_style, force=True)
+        elif saved_mode == "weather":
+            await self.apply_weather_scene()
+        elif saved_mode == "media":
+            if saved_id:
+                try:
+                    await self.apply_media(saved_id)
+                except ValueError:
+                    pass
+        elif saved_mode == "playlist":
+            self.settings.active_mode = "playlist"
+            save_settings(self.settings_path, self.settings)
+            await self._advance_playlist(force=True)
+        elif saved_mode == "cloud":
+            await self.ble.send_command(*protocol.build_cloud_channel())
+        elif saved_mode == "custom_channel":
+            await self.ble.send_command(*protocol.build_custom_channel())
+        elif saved_mode == "slot":
+            try:
+                slot_idx = max(0, min(2, int(saved_id or 0)))
+            except ValueError:
+                slot_idx = 0
+            for cmd_op, payload in protocol.build_show_slot(slot_idx):
+                await self.ble.send_command(cmd_op, payload)
+        elif saved_mode == "vj":
+            try:
+                vj_idx = max(0, min(15, int(saved_id or 0)))
+            except ValueError:
+                vj_idx = 0
+            await self.ble.send_command(*protocol.build_vj(vj_idx))
+
+    async def _tick_now_playing(self) -> None:
+        if not (self.settings.now_playing_enabled and self.ble.connected and self.now_playing.available):
+            return
+        if self.settings.active_mode == "off":
+            return
+        track = await self.now_playing.poll()
+        if track and track.is_playing and track.track_key:
+            self._np_paused_at = 0.0
+            if track.track_key == self._np_suppressed_key:
+                self._np_track = track
+                return
+            if not self._np_active or track.track_key != self._np_last_key:
+                if not self._np_active:
+                    self._np_saved_mode = self.settings.active_mode
+                    self._np_saved_id = self.settings.active_id
+                    self._np_saved_clock_style = self.settings.clock_style
+                    self._np_suppressed_key = ""
+                frames = now_playing.render_now_playing_frames(
+                    track,
+                    show_cover=self.settings.now_playing_show_cover,
+                    scroll_text=self.settings.now_playing_scroll_text,
+                )
+                await self._push_frames(frames)
+                self._np_active = True
+                self._np_last_key = track.track_key
+            self._np_track = track
+        else:
+            self._np_track = track
+            if self._np_active:
+                if self._np_paused_at == 0.0:
+                    self._np_paused_at = time.time()
+                elif time.time() - self._np_paused_at >= 20.0:
+                    await self._restore_saved_after_np()
+
     async def _scheduler_loop(self) -> None:
         while True:
             try:
@@ -332,14 +514,27 @@ class StudioController:
                     if br != self._last_brightness:
                         await self.ble.send_command(*protocol.build_brightness(br))
                         self._last_brightness = br
-                if self.settings.active_mode == "clock":
-                    await self.apply_clock(self.settings.clock_style, force=False)
-                elif self.settings.active_mode == "playlist":
-                    if not self._mix_paused:
-                        await self._advance_playlist(force=False)
-                elif self.settings.active_mode == "theme_mix":
-                    if not self._mix_paused:
-                        await self._advance_theme_mix(force=False)
+                if self.settings.now_playing_enabled:
+                    await self._tick_now_playing()
+                if self.settings.auto_scenes and not self._np_active:
+                    slot = scenes.resolve_time_slot(self.settings)
+                    if self._last_time_slot == "":
+                        self._last_time_slot = slot
+                    elif slot != self._last_time_slot:
+                        self._last_time_slot = slot
+                        await self._apply_scene_slot(slot)
+                if not self._np_active:
+                    if self.settings.active_mode == "clock":
+                        await self.apply_clock(self.settings.clock_style, force=False)
+                    elif self.settings.active_mode == "playlist":
+                        if not self._mix_paused:
+                            await self._advance_playlist(force=False)
+                    elif self.settings.active_mode == "theme_mix":
+                        if not self._mix_paused:
+                            await self._advance_theme_mix(force=False)
+                    elif self.settings.active_mode == "favorites_mix":
+                        if not self._mix_paused:
+                            await self._advance_favorites_mix(force=False)
                 await self.refresh_weather(force=False)
             except asyncio.CancelledError:
                 break
@@ -347,7 +542,10 @@ class StudioController:
                 log.warning("Scheduler error: %s", exc)
 
 
-ALLOWED_DISCOVER_HOSTS = {"fonts.gstatic.com", "raw.githubusercontent.com"}
+ALLOWED_DISCOVER_HOSTS = {"fonts.gstatic.com", "raw.githubusercontent.com", "developer.lametric.com"}
+_DIVOOM_ID_RE = re.compile(r"^\d{1,10}$", re.ASCII)
+_ALLOWED_DISCOVER_SOURCES = {"all", "divoom", "pixel-frames", "lametric", "noto"}
+_ALLOWED_DISCOVER_SORTS = {"popular", "latest"}
 
 
 def _resolve_public_ip(url: str, allowed_hosts: set[str] | None = None) -> tuple[str, str, int, str]:
@@ -472,6 +670,68 @@ def _set_autostart(enabled: bool) -> bool:
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 256 * 1024
+
+
+def _parse_media_opts(getter) -> dict:
+    opts: dict = {}
+    raw_speed = getter("speed")
+    if raw_speed is not None and str(raw_speed).strip() != "":
+        try:
+            val = float(raw_speed)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Некорректная скорость (ожидается 0.5..2.0)") from exc
+        if val != val or abs(val) == float("inf"):
+            raise ValueError("Некорректная скорость (ожидается 0.5..2.0)")
+        opts["speed"] = max(0.5, min(2.0, val))
+    raw_bg = getter("bg")
+    if raw_bg is not None and str(raw_bg).strip() != "":
+        s_bg = str(raw_bg).strip().lower()
+        if s_bg not in ("black", "white") and not (
+            len(s_bg) == 7 and s_bg.startswith("#") and all(c in "0123456789abcdef" for c in s_bg[1:])
+        ):
+            raise ValueError("Некорректный цвет фона (black, white или #RRGGBB)")
+        opts["bg"] = s_bg
+    raw_fit = getter("fit")
+    if raw_fit is not None and str(raw_fit).strip() != "":
+        s_fit = str(raw_fit).strip().lower()
+        if s_fit not in ("contain", "cover"):
+            raise ValueError("Некорректный режим кадрирования (contain или cover)")
+        opts["fit"] = s_fit
+    raw_dither = getter("dither")
+    if raw_dither is not None:
+        if isinstance(raw_dither, bool):
+            opts["dither"] = raw_dither
+        else:
+            opts["dither"] = str(raw_dither).strip().lower() in ("1", "true", "yes", "on")
+    return opts
+
+
+async def _read_upload_form(req: Request) -> tuple[bytes, str, object, JSONResponse | None]:
+    cl_raw = req.headers.get("content-length")
+    if cl_raw is not None:
+        try:
+            content_len = int(cl_raw)
+        except ValueError:
+            return b"", "", None, JSONResponse({"error": "Некорректный Content-Length"}, status_code=400)
+        if content_len > MAX_UPLOAD_REQUEST_BYTES:
+            return b"", "", None, JSONResponse({"error": "Файл превышает 8 МБ"}, status_code=413)
+    form = await req.form()
+    upload = form.get("file")
+    if upload is None or isinstance(upload, str):
+        return b"", "", None, JSONResponse({"error": "Файл не передан"}, status_code=400)
+    buf = bytearray()
+    try:
+        while True:
+            chunk = await upload.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > MAX_UPLOAD_BYTES:
+                return b"", "", None, JSONResponse({"error": "Файл превышает 8 МБ"}, status_code=413)
+    finally:
+        await upload.close()
+    fname = getattr(upload, "filename", "upload.gif") or "upload.gif"
+    return bytes(buf), fname, form, None
 
 
 async def _json_dict(req: Request) -> dict | None:
@@ -610,6 +870,11 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             "weather": asdict(ctrl.weather),
             "preview": ctrl.current_preview,
             "preview_delay_ms": ctrl.current_delay_ms,
+            "time_slot": scenes.resolve_time_slot(ctrl.settings),
+            "now_playing": ctrl.now_playing.status_dict(
+                ctrl.settings.now_playing_enabled, ctrl._np_active, ctrl._np_track
+            ),
+            "special_today": ctrl.dates.get_for_today() if ctrl.settings.special_dates_enabled else None,
         })
 
     async def api_autostart(req: Request):
@@ -646,13 +911,53 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         q = req.query_params.get("q", "")
         cat = req.query_params.get("cat", "all")
         refresh = req.query_params.get("refresh") == "1"
+        source = req.query_params.get("source", "all").strip().lower()
+        if source not in _ALLOWED_DISCOVER_SOURCES:
+            source = "all"
+        sort = req.query_params.get("sort", "popular").strip().lower()
+        if sort not in _ALLOWED_DISCOVER_SORTS:
+            sort = "popular"
+        animated_only = req.query_params.get("animated_only", "").strip().lower() in ("1", "true")
         try:
             offset = max(0, int(req.query_params.get("offset", "0")))
             limit = max(1, min(48, int(req.query_params.get("limit", "24"))))
         except ValueError:
             return JSONResponse({"error": "Некорректные параметры пагинации"}, status_code=400)
-        res = await asyncio.to_thread(discover.search_catalog, ctrl.data_dir, q, cat, offset, limit, refresh)
+        res = await asyncio.to_thread(
+            discover.search_catalog,
+            ctrl.data_dir,
+            q,
+            cat,
+            offset,
+            limit,
+            refresh,
+            source=source,
+            sort=sort,
+            animated_only=animated_only,
+        )
         return JSONResponse(res)
+
+    async def api_discover_divoom_gif(req: Request):
+        gallery_id = req.path_params.get("gallery_id", "")
+        if not isinstance(gallery_id, str) or not _DIVOOM_ID_RE.fullmatch(gallery_id):
+            return JSONResponse({"error": "Некорректный ID Divoom"}, status_code=400)
+        try:
+            raw = await asyncio.to_thread(discover_providers.fetch_divoom_gif_bytes, ctrl.data_dir, gallery_id)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:
+            log.warning("Divoom GIF proxy failed for %s: %s", gallery_id, exc)
+            return JSONResponse({"error": "Не удалось загрузить GIF из Divoom"}, status_code=502)
+        if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_UPLOAD_BYTES or raw[:6] not in (b"GIF87a", b"GIF89a"):
+            return JSONResponse({"error": "Некорректный GIF от Divoom"}, status_code=502)
+        return Response(
+            bytes(raw),
+            media_type="image/gif",
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def api_discover_install(req: Request):
         if not _check_origin(req, require_csrf=True):
@@ -661,13 +966,33 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         if body is None:
             return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
         url = str(body.get("url", "")).strip()
+        divoom_raw = body.get("divoom_id")
+        divoom_id = "" if divoom_raw is None else str(divoom_raw).strip()
         title = str(body.get("title", "")).strip()[:40]
         source_key = str(body.get("source_key", "")).strip()[:120]
         play = bool(body.get("play", True))
         try:
-            raw, fname = await asyncio.to_thread(
-                _fetch_public_media, url, MAX_UPLOAD_BYTES, ALLOWED_DISCOVER_HOSTS
-            )
+            if divoom_id:
+                if not _DIVOOM_ID_RE.fullmatch(divoom_id):
+                    raise ValueError("Некорректный ID Divoom")
+                try:
+                    raw = await asyncio.to_thread(
+                        discover_providers.fetch_divoom_gif_bytes, ctrl.data_dir, divoom_id
+                    )
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    log.warning("Divoom GIF fetch failed for %s: %s", divoom_id, exc)
+                    return JSONResponse({"error": "Не удалось загрузить GIF из Divoom"}, status_code=502)
+                fname = f"divoom_{divoom_id}.gif"
+                if not source_key:
+                    source_key = f"divoom:{divoom_id}"
+            else:
+                raw, fname = await asyncio.to_thread(
+                    _fetch_public_media, url, MAX_UPLOAD_BYTES, ALLOWED_DISCOVER_HOSTS
+                )
+            if len(raw) > MAX_UPLOAD_BYTES:
+                raise ValueError("Файл по ссылке превышает 8 МБ")
             if not (raw[:6] in (b"GIF87a", b"GIF89a") or raw[:8] == b"\x89PNG\r\n\x1a\n"):
                 raise ValueError("Файл по ссылке не является GIF или PNG")
             ext = ".gif" if raw[:6] in (b"GIF87a", b"GIF89a") else ".png"
@@ -675,7 +1000,13 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             async with ctrl._media_lock:
                 entry = await asyncio.to_thread(ctrl.library.add, raw, safe_fname, source_key)
             sent = await ctrl.apply_media(entry["id"]) if play else False
-            return JSONResponse({"ok": True, "item": entry, "sent": sent})
+            return JSONResponse({
+                "ok": True,
+                "item": entry,
+                "sent": sent,
+                "ble_connected": ctrl.ble.connected,
+                "superseded": getattr(ctrl.ble, "_last_anim_superseded", False),
+            })
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -704,6 +1035,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             except (TypeError, ValueError):
                 return JSONResponse({"error": "Некорректный индекс часов"}, status_code=400)
             col = hex_to_rgb(str(body.get("color", "#ff99cc")))
+            ctrl._suppress_now_playing_on_manual()
             ctrl.settings.active_mode = "native_clock"
             save_settings(ctrl.settings_path, ctrl.settings)
             sent = await ctrl.ble.send_command(*protocol.build_clock(idx, col, True, True, True, True))
@@ -733,6 +1065,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         except (TypeError, ValueError):
             return JSONResponse({"error": "Некорректная скорость"}, status_code=400)
         frames = render_scrolling_text(txt, color=color, bg=bg, speed_ms=speed_ms)
+        ctrl._suppress_now_playing_on_manual()
         ctrl.settings.active_mode = "text"
         save_settings(ctrl.settings_path, ctrl.settings)
         sent = await ctrl._push_frames(frames)
@@ -771,10 +1104,12 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 on = bool(body.get("on", True))
                 sent = await ctrl.ble.send_command(*protocol.build_countdown(mins, 0, on))
             elif action == "screen_off":
+                ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "off"
                 save_settings(ctrl.settings_path, ctrl.settings)
                 sent = await ctrl.ble.send_command(*protocol.build_screen_off(ctrl.settings.brightness))
             elif action == "reconnect":
+                ctrl._reset_restore_breaker()
                 await ctrl.ble.trigger_reconnect()
                 sent = True
             else:
@@ -794,18 +1129,57 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             eve_b = max(5, min(100, int(body.get("evening_brightness", ctrl.settings.evening_brightness))))
             night_b = max(5, min(100, int(body.get("night_brightness", ctrl.settings.night_brightness))))
             interval_s = max(10, min(3600, int(body.get("playlist_interval_sec", ctrl.settings.playlist_interval_sec))))
+            slot_starts: dict[str, int] = {}
+            for slot in scenes.TIME_SLOTS:
+                key = f"{slot}_start"
+                if key in body:
+                    slot_starts[key] = max(0, min(23, int(body[key])))
         except (TypeError, ValueError):
             return JSONResponse({"error": "Некорректные числовые настройки"}, status_code=400)
+        slot_modes: dict[str, str] = {}
+        slot_themes: dict[str, str] = {}
+        for slot in scenes.TIME_SLOTS:
+            mkey = f"{slot}_mode"
+            if mkey in body:
+                mval = str(body[mkey]).strip()
+                if mval not in scenes.SCENE_MODES:
+                    return JSONResponse({"error": f"Неизвестный режим сцены: {mval}"}, status_code=400)
+                slot_modes[mkey] = mval
+            tkey = f"{slot}_theme_id"
+            if tkey in body:
+                tval = str(body[tkey]).strip()
+                if tval and tval not in themes.THEMES:
+                    return JSONResponse({"error": f"Unknown theme: {tval}"}, status_code=400)
+                if tval:
+                    slot_themes[tkey] = tval
         old_city = ctrl.settings.city
         if "city" in body:
             ctrl.settings.city = body["city"]
         if "auto_brightness" in body:
             ctrl.settings.auto_brightness = body["auto_brightness"]
+        for bkey in (
+            "onboarding_done",
+            "auto_scenes",
+            "now_playing_enabled",
+            "now_playing_show_cover",
+            "now_playing_scroll_text",
+            "special_dates_enabled",
+        ):
+            if bkey in body:
+                setattr(ctrl.settings, bkey, bool(body[bkey]))
+        for key, val in slot_starts.items():
+            setattr(ctrl.settings, key, val)
+        for key, val in slot_modes.items():
+            setattr(ctrl.settings, key, val)
+        for key, val in slot_themes.items():
+            setattr(ctrl.settings, key, val)
         ctrl.settings.day_brightness = day_b
         ctrl.settings.evening_brightness = eve_b
         ctrl.settings.night_brightness = night_b
         ctrl.settings.playlist_interval_sec = interval_s
         save_settings(ctrl.settings_path, ctrl.settings)
+        if not ctrl.settings.now_playing_enabled and ctrl._np_active:
+            await ctrl._restore_saved_after_np()
         if ctrl.settings.city != old_city:
             await ctrl.refresh_weather(force=True)
         if ctrl.settings.auto_brightness and ctrl.ble.connected:
@@ -820,38 +1194,29 @@ def create_app(controller: StudioController | None = None) -> Starlette:
     async def api_media_upload(req: Request):
         if not _check_origin(req, require_csrf=True):
             return JSONResponse({"error": "Forbidden"}, status_code=403)
-        cl_raw = req.headers.get("content-length")
-        if cl_raw is not None:
-            try:
-                content_len = int(cl_raw)
-            except ValueError:
-                return JSONResponse({"error": "Некорректный Content-Length"}, status_code=400)
-            if content_len > MAX_UPLOAD_REQUEST_BYTES:
-                return JSONResponse({"error": "Файл превышает 8 МБ"}, status_code=413)
-        form = await req.form()
-        upload = form.get("file")
-        if upload is None or isinstance(upload, str):
-            return JSONResponse({"error": "Файл не передан"}, status_code=400)
-        buf = bytearray()
+        raw, fname, form, err = await _read_upload_form(req)
+        if err is not None:
+            return err
         try:
-            while True:
-                chunk = await upload.read(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if len(buf) > MAX_UPLOAD_BYTES:
-                    return JSONResponse({"error": "Файл превышает 8 МБ"}, status_code=413)
-        finally:
-            await upload.close()
-        raw = bytes(buf)
-        try:
+            opts = _parse_media_opts(lambda k: form.get(k))
             async with ctrl._media_lock:
-                entry = await asyncio.to_thread(
-                    ctrl.library.add, raw, getattr(upload, "filename", "upload.gif") or "upload.gif"
-                )
+                entry = await asyncio.to_thread(ctrl.library.add, raw, fname, "", **opts)
             if bool(form.get("play", "1") == "1"):
                 await ctrl.apply_media(entry["id"])
             return JSONResponse({"ok": True, "item": entry})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def api_media_preview(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        raw, fname, form, err = await _read_upload_form(req)
+        if err is not None:
+            return err
+        try:
+            opts = _parse_media_opts(lambda k: form.get(k))
+            preview = await asyncio.to_thread(preview_upload_to_16x16, raw, fname, **opts)
+            return JSONResponse(preview)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -891,12 +1256,29 @@ def create_app(controller: StudioController | None = None) -> Starlette:
     async def api_themes_mix(req: Request):
         if not _check_origin(req, require_csrf=True):
             return JSONResponse({"error": "Forbidden"}, status_code=403)
+        ctrl._suppress_now_playing_on_manual()
         ctrl.settings.active_mode = "theme_mix"
         save_settings(ctrl.settings_path, ctrl.settings)
         sent = await ctrl._advance_theme_mix(force=True)
         if sent:
             ctrl._reset_restore_breaker()
         return JSONResponse({"ok": True, "sent": sent, "active_id": ctrl.settings.active_id})
+
+    async def api_themes_favorites_mix(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        ctrl._suppress_now_playing_on_manual()
+        ctrl.settings.active_mode = "favorites_mix"
+        save_settings(ctrl.settings_path, ctrl.settings)
+        sent, used_fav = await ctrl._advance_favorites_mix(force=True)
+        if sent:
+            ctrl._reset_restore_breaker()
+        return JSONResponse({
+            "ok": True,
+            "sent": sent,
+            "active_id": ctrl.settings.active_id,
+            "used_favorites": used_fav,
+        })
 
     async def api_paint(req: Request):
         if not _check_origin(req, require_csrf=True):
@@ -923,6 +1305,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             name = str(body.get("name") or "рисунок").strip()[:30]
             async with ctrl._media_lock:
                 saved_item = await asyncio.to_thread(ctrl.library.add, buf.getvalue(), f"{name}.png")
+        ctrl._suppress_now_playing_on_manual()
         ctrl.settings.active_mode = "paint"
         save_settings(ctrl.settings_path, ctrl.settings)
         sent = await ctrl._push_frames([(raw_rgb, 1000)])
@@ -936,9 +1319,10 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
         url = str(body.get("url", "")).strip()
         try:
+            opts = _parse_media_opts(lambda k: body.get(k))
             raw, fname = await asyncio.to_thread(_fetch_public_media, url)
             async with ctrl._media_lock:
-                entry = await asyncio.to_thread(ctrl.library.add, raw, fname)
+                entry = await asyncio.to_thread(ctrl.library.add, raw, fname, "", **opts)
             if body.get("play", True):
                 await ctrl.apply_media(entry["id"])
             return JSONResponse({"ok": True, "item": entry})
@@ -957,6 +1341,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             return JSONResponse({"error": "Некорректный номер слота"}, status_code=400)
         op = str(body.get("op", "show"))
         if op == "show":
+            ctrl._suppress_now_playing_on_manual()
             ctrl.settings.active_mode = "slot"
             ctrl.settings.active_id = str(slot)
             save_settings(ctrl.settings_path, ctrl.settings)
@@ -989,6 +1374,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             if kind == "native_clock":
                 idx = max(0, min(18, int(body.get("index", 0))))
                 col = hex_to_rgb(str(body.get("color", "#ff99cc")))
+                ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "native_clock"
                 save_settings(ctrl.settings_path, ctrl.settings)
                 sent = await ctrl.ble.send_command(*protocol.build_clock(idx, col, True, True, True, True))
@@ -1010,15 +1396,18 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 gid = max(0, min(len(protocol.DITOO_GAMES), int(body.get("id", 0))))
                 sent = await ctrl.ble.send_command(*protocol.build_game(gid))
             elif kind == "cloud_channel":
+                ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "cloud"
                 save_settings(ctrl.settings_path, ctrl.settings)
                 sent = await ctrl.ble.send_command(*protocol.build_cloud_channel())
             elif kind == "custom_channel":
+                ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "custom_channel"
                 save_settings(ctrl.settings_path, ctrl.settings)
                 sent = await ctrl.ble.send_command(*protocol.build_custom_channel())
             elif kind == "vj":
                 idx = max(0, min(15, int(body.get("index", 0))))
+                ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "vj"
                 ctrl.settings.active_id = str(idx)
                 save_settings(ctrl.settings_path, ctrl.settings)
@@ -1032,12 +1421,111 @@ def create_app(controller: StudioController | None = None) -> Starlette:
     async def api_playlist_start(req: Request):
         if not _check_origin(req, require_csrf=True):
             return JSONResponse({"error": "Forbidden"}, status_code=403)
+        ctrl._suppress_now_playing_on_manual()
         ctrl.settings.active_mode = "playlist"
         save_settings(ctrl.settings_path, ctrl.settings)
         sent = await ctrl._advance_playlist(force=True)
         if sent:
             ctrl._reset_restore_breaker()
         return JSONResponse({"ok": True, "sent": sent})
+
+    async def api_onboarding_complete(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        body = await _json_dict(req)
+        if body is None:
+            body = {}
+        ctrl.settings.onboarding_done = True
+        save_settings(ctrl.settings_path, ctrl.settings)
+        if "autostart" in body:
+            _set_autostart(bool(body["autostart"]))
+        if ctrl.ble.connected and ctrl.settings.active_mode == "keep":
+            welcome_tid = "hearts" if "hearts" in themes.THEMES else ("sakura" if "sakura" in themes.THEMES else "")
+            if welcome_tid:
+                try:
+                    await ctrl.apply_theme(welcome_tid)
+                except ValueError:
+                    pass
+        return JSONResponse({
+            "ok": True,
+            "onboarding_done": True,
+            "autostart": _autostart_enabled(),
+        })
+
+    async def api_dates_list(_req: Request):
+        wid = scenes.pick_warm_theme_of_day(list(themes.THEMES.keys()))
+        title = themes.THEMES[wid][0] if wid in themes.THEMES else wid
+        return JSONResponse({
+            "ok": True,
+            "dates": ctrl.dates.list_all(),
+            "today": ctrl.dates.get_for_today(),
+            "warm_theme_id": wid,
+            "warm_theme_title": title,
+        })
+
+    async def api_dates_add(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        body = await _json_dict(req)
+        if body is None:
+            return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
+        try:
+            entry = ctrl.dates.add(
+                str(body.get("mmdd", "")),
+                str(body.get("title", "")),
+                str(body.get("theme_id", "")),
+                str(body.get("greeting", "")),
+            )
+            return JSONResponse({"ok": True, "date": entry, "dates": ctrl.dates.list_all()})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def api_dates_delete(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        ok = ctrl.dates.delete(req.path_params["date_id"])
+        if not ok:
+            return JSONResponse({"error": "Дата не найдена или является встроенной"}, status_code=404)
+        return JSONResponse({"ok": True, "dates": ctrl.dates.list_all()})
+
+    async def api_dates_warm_today(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        tid = scenes.pick_warm_theme_of_day(list(themes.THEMES.keys()))
+        if not tid:
+            return JSONResponse({"error": "Нет доступных тем"}, status_code=400)
+        title = themes.THEMES[tid][0] if tid in themes.THEMES else tid
+        sent = await ctrl.apply_theme(tid)
+        return JSONResponse({"ok": True, "sent": sent, "theme_id": tid, "title": title})
+
+    async def api_now_playing(_req: Request):
+        return JSONResponse(ctrl.now_playing.status_dict(
+            ctrl.settings.now_playing_enabled, ctrl._np_active, ctrl._np_track
+        ))
+
+    async def api_now_playing_toggle(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        body = await _json_dict(req)
+        if body is None:
+            return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
+        was_enabled = ctrl.settings.now_playing_enabled
+        if "enabled" in body:
+            ctrl.settings.now_playing_enabled = bool(body["enabled"])
+        if "show_cover" in body:
+            ctrl.settings.now_playing_show_cover = bool(body["show_cover"])
+        if "scroll_text" in body:
+            ctrl.settings.now_playing_scroll_text = bool(body["scroll_text"])
+        save_settings(ctrl.settings_path, ctrl.settings)
+        if was_enabled and not ctrl.settings.now_playing_enabled and ctrl._np_active:
+            await ctrl._restore_saved_after_np()
+        return JSONResponse({
+            "ok": True,
+            "now_playing": ctrl.now_playing.status_dict(
+                ctrl.settings.now_playing_enabled, ctrl._np_active, ctrl._np_track
+            ),
+            "settings": asdict(ctrl.settings),
+        })
 
     async def _handle_bleak_error(_req: Request, _exc: BleakError) -> JSONResponse:
         return JSONResponse({"error": "Колонка не подключена"}, status_code=503)
@@ -1053,7 +1541,16 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         Route("/api/themes", api_themes),
         Route("/api/themes/favorite", api_theme_favorite, methods=["POST"]),
         Route("/api/themes/mix", api_themes_mix, methods=["POST"]),
+        Route("/api/themes/favorites_mix", api_themes_favorites_mix, methods=["POST"]),
+        Route("/api/onboarding/complete", api_onboarding_complete, methods=["POST"]),
+        Route("/api/dates", api_dates_list, methods=["GET"]),
+        Route("/api/dates", api_dates_add, methods=["POST"]),
+        Route("/api/dates/warm_today", api_dates_warm_today, methods=["POST"]),
+        Route("/api/dates/{date_id}", api_dates_delete, methods=["DELETE"]),
+        Route("/api/now_playing", api_now_playing, methods=["GET"]),
+        Route("/api/now_playing/toggle", api_now_playing_toggle, methods=["POST"]),
         Route("/api/discover", api_discover, methods=["GET"]),
+        Route("/api/discover/divoom_gif/{gallery_id}", api_discover_divoom_gif, methods=["GET"]),
         Route("/api/discover/install", api_discover_install, methods=["POST"]),
         Route("/api/theme", api_apply_theme, methods=["POST"]),
         Route("/api/paint", api_paint, methods=["POST"]),
@@ -1064,6 +1561,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         Route("/api/settings", api_settings, methods=["POST"]),
         Route("/api/media", api_media_list, methods=["GET"]),
         Route("/api/media", api_media_upload, methods=["POST"]),
+        Route("/api/media/preview", api_media_preview, methods=["POST"]),
         Route("/api/media/url", api_media_url, methods=["POST"]),
         Route("/api/slot", api_slot, methods=["POST"]),
         Route("/api/hardware", api_hardware, methods=["POST"]),

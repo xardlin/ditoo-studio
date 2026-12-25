@@ -213,18 +213,27 @@ namespace DitooStudio
         private readonly string _stateRoot;
         private readonly int _preferredPort;
         private readonly NotifyIcon _tray;
+        private readonly ToolStripMenuItem _statusItem;
         private readonly ToolStripMenuItem _autostartItem;
         private readonly Label _splashLabel;
         private readonly IntPtr _job;
         private readonly EventWaitHandle _showEvent;
         private readonly EventWaitHandle _exitEvent;
+        private readonly object _resumeLock = new object();
+        private CancellationTokenSource _resumeCts;
+        private CancellationTokenSource _statusCts;
+        private Task _statusTask;
         private Task _ipcTask;
         private WebView2 _webView;
         private Process _launcherProc;
         private bool _ownsLauncher;
         private bool _jobAssigned;
+        private bool _powerSubscribed;
+        private bool _resourcesDisposed;
         private string _serverUrl = "";
         private string _csrfToken = "";
+        private string _lastTrayTip = "";
+        private string _lastStatusText = "";
         private bool _forceExit;
         private bool _balloonShown;
         private bool _ready;
@@ -267,19 +276,38 @@ namespace DitooStudio
             StartIpcListeners();
 
             var menu = new ContextMenuStrip();
+            _statusItem = new ToolStripMenuItem("◌ Запуск Ditoo Studio…") { Enabled = false };
             var openItem = new ToolStripMenuItem("✨ Открыть Ditoo Studio", null, (s, e) => RestoreWindow());
             openItem.Font = new Font(openItem.Font, FontStyle.Bold);
+            var favItem = new ToolStripMenuItem("★ Избранное", null, (s, e) => SendApiPost("/api/themes/favorites_mix", "{}"));
+            var clockItem = new ToolStripMenuItem("🌤️ Часы с погодой", null, (s, e) => SendApiPost("/api/clock", "{\"style\":\"pastel\"}"));
+            var offItem = new ToolStripMenuItem("🌙 Экран выкл", null, (s, e) => SendApiPost("/api/controls", "{\"action\":\"screen_off\"}"));
             var cloudItem = new ToolStripMenuItem("🎀 Родные гифки колонки", null, (s, e) => SendApiPost("/api/hardware", "{\"kind\":\"cloud_channel\"}"));
             var mixItem = new ToolStripMenuItem("🔀 Микс тем", null, (s, e) => SendApiPost("/api/themes/mix", "{}"));
+            var reconnectItem = new ToolStripMenuItem("🔄 Переподключить", null, (s, e) => SendApiPost("/api/controls", "{\"action\":\"reconnect\"}"));
             _autostartItem = new ToolStripMenuItem("🚀 Автозапуск с Windows", null, (s, e) => ToggleAutostart());
             _autostartItem.Checked = IsAutostartEnabled();
             var exitItem = new ToolStripMenuItem("🚪 Выход", null, (s, e) => QuitApp());
-            menu.Items.AddRange(new ToolStripItem[] { openItem, new ToolStripSeparator(), cloudItem, mixItem, new ToolStripSeparator(), _autostartItem, new ToolStripSeparator(), exitItem });
+            menu.Items.AddRange(new ToolStripItem[] {
+                _statusItem,
+                openItem,
+                new ToolStripSeparator(),
+                favItem,
+                clockItem,
+                offItem,
+                cloudItem,
+                mixItem,
+                reconnectItem,
+                new ToolStripSeparator(),
+                _autostartItem,
+                new ToolStripSeparator(),
+                exitItem
+            });
 
             _tray = new NotifyIcon
             {
                 Icon = _appIcon,
-                Text = "Ditoo Studio — управление Ditoo Pro",
+                Text = TruncateTrayText("Ditoo Studio — управление Ditoo Pro"),
                 ContextMenuStrip = menu,
                 Visible = true
             };
@@ -289,12 +317,15 @@ namespace DitooStudio
             Resize += OnFormResize;
             FormClosing += OnFormClosing;
             Shown += OnFirstShown;
+            SubscribePowerEvents();
+            _balloonShown = File.Exists(Path.Combine(_stateRoot, "state", "tray_hint_shown"));
             if (startMinimized)
             {
                 ShowInTaskbar = false;
                 WindowState = FormWindowState.Minimized;
                 Opacity = 0;
             }
+            StartStatusPolling();
             Task.Run(() => StartBackendAndLoad(startMinimized));
         }
 
@@ -306,12 +337,97 @@ namespace DitooStudio
 
         private void OnFirstShown(object sender, EventArgs e)
         {
+            NativeMethods.ApplyDarkTitleBar(Handle);
             if (Opacity == 0)
             {
                 Hide();
                 Opacity = 1;
                 ShowInTaskbar = true;
             }
+        }
+
+        private void SubscribePowerEvents()
+        {
+            if (_powerSubscribed) return;
+            try
+            {
+                SystemEvents.PowerModeChanged += OnPowerModeChanged;
+                _powerSubscribed = true;
+            }
+            catch { }
+        }
+
+        private void UnsubscribePowerEvents()
+        {
+            if (!_powerSubscribed) return;
+            _powerSubscribed = false;
+            try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (_forceExit || IsDisposed) return;
+            if (e.Mode == PowerModes.Suspend)
+            {
+                CancelResumeReconnect();
+                return;
+            }
+            if (e.Mode == PowerModes.Resume)
+            {
+                ScheduleResumeReconnect();
+            }
+        }
+
+        private void CancelResumeReconnect()
+        {
+            CancellationTokenSource oldCts = null;
+            lock (_resumeLock)
+            {
+                oldCts = _resumeCts;
+                _resumeCts = null;
+            }
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+            }
+        }
+
+        private void ScheduleResumeReconnect()
+        {
+            if (_forceExit || IsDisposed) return;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            CancellationTokenSource oldCts = null;
+            lock (_resumeLock)
+            {
+                if (_forceExit || IsDisposed) { cts.Dispose(); return; }
+                oldCts = _resumeCts;
+                _resumeCts = cts;
+            }
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+            }
+            CancellationToken token = cts.Token;
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(4000, token).ConfigureAwait(false);
+                    if (token.IsCancellationRequested || _forceExit || IsDisposed) return;
+                    SendApiPost("/api/controls", "{\"action\":\"reconnect\"}");
+                }
+                catch (OperationCanceledException) { }
+                catch { }
+                finally
+                {
+                    lock (_resumeLock)
+                    {
+                        if (ReferenceEquals(_resumeCts, cts))
+                            _resumeCts = null;
+                    }
+                    try { cts.Dispose(); } catch { }
+                }
+            });
         }
 
         private void StartIpcListeners()
@@ -597,8 +713,14 @@ namespace DitooStudio
                 }
                 catch (WebException wex)
                 {
-                    var hr = wex.Response as HttpWebResponse;
-                    if (!retried && hr != null && hr.StatusCode == HttpStatusCode.Forbidden)
+                    bool shouldRetry = false;
+                    using (var resp = wex.Response)
+                    {
+                        var hr = resp as HttpWebResponse;
+                        if (!retried && hr != null && hr.StatusCode == HttpStatusCode.Forbidden)
+                            shouldRetry = true;
+                    }
+                    if (shouldRetry)
                     {
                         RefreshCsrfToken();
                         SendApiPost(path, jsonBody, true);
@@ -634,13 +756,231 @@ namespace DitooStudio
             catch { }
         }
 
+        private void StartStatusPolling()
+        {
+            _statusCts = new CancellationTokenSource();
+            CancellationToken token = _statusCts.Token;
+            _statusTask = Task.Run(() => PollStatusLoop(token));
+        }
+
+        private async Task PollStatusLoop(CancellationToken token)
+        {
+            while (!token.IsCancellationRequested && !_forceExit)
+            {
+                try
+                {
+                    if (_ready && !string.IsNullOrEmpty(_serverUrl))
+                        FetchAndApplyStatus(token);
+                }
+                catch { }
+                try
+                {
+                    await Task.Delay(5000, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch { }
+            }
+        }
+
+        private void FetchAndApplyStatus(CancellationToken token)
+        {
+            if (token.IsCancellationRequested || _forceExit) return;
+            var req = (HttpWebRequest)WebRequest.Create(_serverUrl + "/api/status");
+            req.Method = "GET";
+            req.Timeout = 2000;
+            req.ReadWriteTimeout = 2000;
+            req.AllowAutoRedirect = false;
+            string json;
+            using (var resp = req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                json = sr.ReadToEnd();
+            if (token.IsCancellationRequested || _forceExit || string.IsNullOrEmpty(json)) return;
+
+            string bleJson = ExtractJsonSection(json, "ble");
+            string bleState = ExtractJsonString(bleJson, "state").ToLowerInvariant();
+            string deviceName = CleanSingleLine(ExtractJsonString(bleJson, "device_name"));
+
+            string npJson = ExtractJsonSection(json, "now_playing");
+            bool npActive = ExtractJsonBool(npJson, "active");
+            string npTitle = CleanSingleLine(ExtractJsonString(npJson, "title"));
+
+            string menuText;
+            string tip;
+            switch (bleState)
+            {
+                case "connected":
+                    string devLabel = string.IsNullOrEmpty(deviceName) ? "Ditoo Pro" : deviceName;
+                    menuText = "● Подключено · " + devLabel;
+                    tip = "Ditoo Studio · " + devLabel;
+                    if (npActive && !string.IsNullOrEmpty(npTitle))
+                    {
+                        menuText += " ♪ " + npTitle;
+                        string candidate = "Ditoo Studio · ♪ " + npTitle;
+                        if (candidate.Length <= 62) tip = candidate;
+                        else tip = candidate.Substring(0, 61) + "…";
+                    }
+                    break;
+                case "scanning":
+                    menuText = "◌ Ищу колонку…";
+                    tip = "Ditoo Studio — ищу колонку…";
+                    break;
+                case "connecting":
+                    menuText = "◌ Подключаюсь…";
+                    tip = "Ditoo Studio — подключаюсь…";
+                    break;
+                case "error":
+                    menuText = "⚠ Нужна помощь";
+                    tip = "Ditoo Studio — нужна помощь";
+                    break;
+                default:
+                    menuText = "○ Колонка не подключена";
+                    tip = "Ditoo Studio — не подключена";
+                    break;
+            }
+            if (menuText.Length > 72) menuText = menuText.Substring(0, 71) + "…";
+            tip = TruncateTrayText(tip);
+            ApplyTrayStatus(menuText, tip);
+        }
+
+        private void ApplyTrayStatus(string menuText, string tip)
+        {
+            if (_forceExit || IsDisposed || Disposing || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (_forceExit || IsDisposed || Disposing) return;
+                    try
+                    {
+                        if (_statusItem != null && _lastStatusText != menuText)
+                        {
+                            _lastStatusText = menuText;
+                            _statusItem.Text = menuText;
+                        }
+                        if (_tray != null && _lastTrayTip != tip)
+                        {
+                            _lastTrayTip = tip;
+                            _tray.Text = TruncateTrayText(tip);
+                        }
+                    }
+                    catch { }
+                }));
+            }
+            catch { }
+        }
+
+        private static string TruncateTrayText(string tip)
+        {
+            if (tip == null) return "";
+            return tip.Length > 62 ? tip.Substring(0, 62) : tip;
+        }
+
+        private static string CleanSingleLine(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            var cleaned = Regex.Replace(value, "[\\r\\n\\t]+", " ").Trim();
+            return cleaned;
+        }
+
+        private static string ExtractJsonSection(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\{");
+            if (!m.Success) return "";
+            int start = m.Index + m.Length - 1;
+            int depth = 0;
+            bool inStr = false;
+            bool esc = false;
+            for (int i = start; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inStr)
+                {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                    continue;
+                }
+                if (c == '"') inStr = true;
+                else if (c == '{') depth++;
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0) return json.Substring(start, i - start + 1);
+                }
+            }
+            return "";
+        }
+
+        private static string ExtractJsonString(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            if (!m.Success) return "";
+            return UnescapeJsonString(m.Groups[1].Value);
+        }
+
+        private static bool ExtractJsonBool(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return false;
+            return Regex.IsMatch(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*true\\b");
+        }
+
+        private static string UnescapeJsonString(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.IndexOf('\\') < 0) return value;
+            return Regex.Replace(value, @"\\u([0-9a-fA-F]{4})|\\(.)", m =>
+            {
+                if (m.Groups[1].Success)
+                {
+                    int code;
+                    if (int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out code))
+                        return ((char)code).ToString();
+                }
+                string esc = m.Groups[2].Value;
+                switch (esc)
+                {
+                    case "n": return "\n";
+                    case "r": return "\r";
+                    case "t": return "\t";
+                    case "\"": return "\"";
+                    case "\\": return "\\";
+                    case "/": return "/";
+                    case "b": return "\b";
+                    case "f": return "\f";
+                    default: return esc;
+                }
+            });
+        }
+
         private void RestoreWindow()
         {
             ShowInTaskbar = true;
             Show();
             WindowState = FormWindowState.Normal;
+            NativeMethods.ApplyDarkTitleBar(Handle);
             Activate();
             BringToFront();
+        }
+
+        private void ShowTrayHintOnce(string text)
+        {
+            if (_balloonShown) return;
+            _balloonShown = true;
+            string marker = Path.Combine(_stateRoot, "state", "tray_hint_shown");
+            try
+            {
+                if (File.Exists(marker)) return;
+                Directory.CreateDirectory(Path.GetDirectoryName(marker));
+                File.WriteAllText(marker, "1\n", Encoding.UTF8);
+            }
+            catch { }
+            try
+            {
+                if (!_forceExit && !IsDisposed && _tray != null)
+                    _tray.ShowBalloonTip(2500, "Ditoo Studio ✨", text, ToolTipIcon.Info);
+            }
+            catch { }
         }
 
         private void OnFormResize(object sender, EventArgs e)
@@ -648,11 +988,7 @@ namespace DitooStudio
             if (!_forceExit && WindowState == FormWindowState.Minimized && Visible)
             {
                 Hide();
-                if (!_balloonShown)
-                {
-                    _balloonShown = true;
-                    _tray.ShowBalloonTip(2500, "Ditoo Studio ✨", "Свёрнуто в трей — клик по иконке вернёт окно.", ToolTipIcon.Info);
-                }
+                ShowTrayHintOnce("Свернулся в трей — колонка продолжает работать. Клик по иконке вернёт окно.");
             }
         }
 
@@ -662,21 +998,31 @@ namespace DitooStudio
             {
                 e.Cancel = true;
                 Hide();
-                if (!_balloonShown)
-                {
-                    _balloonShown = true;
-                    _tray.ShowBalloonTip(2500, "Ditoo Studio ✨", "Свёрнуто в трей — колонка продолжает работать. Двойной клик откроет окно.", ToolTipIcon.Info);
-                }
+                ShowTrayHintOnce("Свернулся в трей — колонка продолжает работать. Двойной клик откроет окно.");
             }
         }
 
-        private void QuitApp()
+        private void CleanupResources()
         {
-            if (_forceExit) return;
-            _forceExit = true;
+            UnsubscribePowerEvents();
+            CancelResumeReconnect();
+            if (_statusCts != null)
+            {
+                try { _statusCts.Cancel(); } catch { }
+            }
+            if (_resourcesDisposed) return;
+            _resourcesDisposed = true;
             try { if (_ipcTask != null && Task.CurrentId != _ipcTask.Id) _ipcTask.Wait(750); } catch { }
-            try { _tray.Visible = false; _tray.Dispose(); } catch { }
-            try { if (_webView != null) _webView.Dispose(); } catch { }
+            bool statusDone = _statusTask == null || _statusTask.IsCompleted;
+            try
+            {
+                if (_statusTask != null && Task.CurrentId != _statusTask.Id)
+                    statusDone = _statusTask.Wait(300);
+            }
+            catch { statusDone = true; }
+            try { if (statusDone && _statusCts != null) { _statusCts.Dispose(); _statusCts = null; } } catch { }
+            try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { }
+            try { if (_webView != null) { _webView.Dispose(); _webView = null; } } catch { }
             try
             {
                 if (_ownsLauncher && _launcherProc != null && !_launcherProc.HasExited && !_jobAssigned)
@@ -685,7 +1031,24 @@ namespace DitooStudio
             catch { }
             try { if (_job != IntPtr.Zero) NativeMethods.CloseHandle(_job); } catch { }
             try { if (_appIcon != null && _appIcon != SystemIcons.Application) _appIcon.Dispose(); } catch { }
+        }
+
+        private void QuitApp()
+        {
+            if (_forceExit) return;
+            _forceExit = true;
+            CleanupResources();
             Application.Exit();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _forceExit = true;
+                CleanupResources();
+            }
+            base.Dispose(disposing);
         }
     }
 }

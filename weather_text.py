@@ -40,6 +40,24 @@ class StudioSettings:
     clock_style: str = "pastel"
     preferred_address: str = ""
     favorite_themes: list[str] = field(default_factory=list)
+    onboarding_done: bool = False
+    auto_scenes: bool = False
+    morning_start: int = 7
+    day_start: int = 10
+    evening_start: int = 19
+    night_start: int = 23
+    morning_mode: str = "clock"
+    day_mode: str = "favorites_mix"
+    evening_mode: str = "theme"
+    night_mode: str = "off"
+    morning_theme_id: str = "sakura"
+    day_theme_id: str = "cat"
+    evening_theme_id: str = "fireplace"
+    night_theme_id: str = "starry"
+    now_playing_enabled: bool = False
+    now_playing_show_cover: bool = True
+    now_playing_scroll_text: bool = True
+    special_dates_enabled: bool = True
 
 
 def _sanitize_favorites(raw_favs: object, limit: int = 200) -> list[str]:

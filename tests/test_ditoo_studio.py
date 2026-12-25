@@ -503,7 +503,7 @@ def test_p1_lazy_server_import_does_not_create_data_dir(tmp_path: Path):
 
 
 def test_max_anim_chunk_and_shared_palette_quantization():
-    assert protocol.MAX_ANIM_CHUNK == 180
+    assert protocol.MAX_ANIM_CHUNK == 256
     # Build two gradient frames with > 200 unique colors each
     f1 = bytearray()
     f2 = bytearray()
@@ -513,7 +513,12 @@ def test_max_anim_chunk_and_shared_palette_quantization():
     anim = protocol.encode_animation_frames([(bytes(f1), 120), (bytes(f2), 140)])
     cmds = protocol.build_animation_commands(anim)
     assert cmds and all(op == protocol.OP_ANIMATION for op, _ in cmds)
-    assert all(len(payload) <= 187 for _, payload in cmds)
+    assert all(len(payload) <= 263 for _, payload in cmds)
+    assert len(cmds) >= 3  # header + at least two 256-byte chunks
+    sub0, _total0, offset0 = struct.unpack_from("<BIH", cmds[1][1], 0)
+    sub1, _total1, offset1 = struct.unpack_from("<BIH", cmds[2][1], 0)
+    assert sub0 == 1 and offset0 == 0 and len(cmds[1][1]) - 7 == 256
+    assert sub1 == 1 and offset1 == 1
 
     # Walk concatenated 0xAA frames and verify exact lengths + shared <=48 palette
     off = 0
@@ -729,6 +734,9 @@ def test_discover_search_cache_recovery_and_offline(tmp_path: Path, monkeypatch)
     import os
     import time
     import discover
+    import discover_providers
+
+    monkeypatch.setattr(discover_providers, "load_pixel_frames", lambda _d, refresh=False: ([], False))
 
     sample_payload = {
         "icons": [
@@ -787,6 +795,9 @@ def test_discover_search_cache_recovery_and_offline(tmp_path: Path, monkeypatch)
 def test_discover_install_and_favorite_routes(tmp_path: Path, monkeypatch):
     import json
     import discover
+    import discover_providers
+
+    monkeypatch.setattr(discover_providers, "load_pixel_frames", lambda _d, refresh=False: ([], False))
     import server
     from weather_text import load_settings
 

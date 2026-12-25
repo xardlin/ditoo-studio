@@ -44,6 +44,7 @@ class DitooBleManager:
         self._client: BleakClient | None = None
         self._seq = protocol.BLE_SEQ_MIN
         self._use_wwr = True
+        self._can_write_resp = False
         self._chunk_size = 20
         self._rx_buf = bytearray()
         self._ack_event = asyncio.Event()
@@ -53,8 +54,10 @@ class DitooBleManager:
 
         self._write_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._disconnect_event = asyncio.Event()
         self._supervisor_task: asyncio.Task | None = None
+        self._reconnect_gen = 0
         self._upload_gen = 0
         self._last_anim_ok = True
         self._last_anim_superseded: bool = False
@@ -70,21 +73,24 @@ class DitooBleManager:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         self._disconnect_event.set()
         if self._supervisor_task:
             self._supervisor_task.cancel()
             try:
                 await self._supervisor_task
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
         await self._close_client()
         self.status.state = "disconnected"
         self.status.message = "Остановлено"
 
     async def trigger_reconnect(self) -> None:
+        self._reconnect_gen += 1
         self.status.reconnect_attempts = 0
-        await self._close_client()
+        self._wake_event.set()
         self._disconnect_event.set()
+        await self._close_client()
 
     async def _discover(self):
         self.status.state = "scanning"
@@ -187,12 +193,14 @@ class DitooBleManager:
         if w_char is None:
             raise BleakError("Characteristic 49535343-8841 not found")
         props = set(w_char.properties or [])
+        self._can_write_resp = "write" in props
         max_wwr = int(getattr(w_char, "max_write_without_response_size", 20) or 20)
         self.status.mtu_size = int(getattr(client, "mtu_size", 0) or 0)
 
         for try_wwr in ([True, False] if "write-without-response" in props else [False]):
             self._use_wwr = try_wwr
-            self._chunk_size = min(max(20, max_wwr), 220) if try_wwr else 20
+            # Keep 277-byte 0x8B/0x8C envelopes atomic when MTU allows (verified 3/3 on FW 306001, mtu=527).
+            self._chunk_size = min(max(20, max_wwr), 480) if try_wwr else 20
             self.status.chunk_size = self._chunk_size
             try:
                 ok = await self._send_locked(protocol.OP_GET_VOLUME, b"", timeout=3.0)
@@ -206,12 +214,18 @@ class DitooBleManager:
     async def _supervise(self) -> None:
         backoff = 2.0
         while not self._stop_event.is_set():
+            gen = self._reconnect_gen
+            self._wake_event.clear()
             try:
                 dev = await self._discover()
                 if dev is None:
                     self.status.state = "disconnected"
                     self.status.message = "DitooPro-Light не найдена. Проверьте питание колонки."
                     self.status.reconnect_attempts += 1
+                    if self._reconnect_gen != gen:
+                        self._wake_event.clear()
+                        backoff = 2.0
+                        continue
                     await self._wait_stop(min(backoff + random.uniform(0, 0.7), 15.0))
                     backoff = min(backoff * 1.5, 15.0)
                     continue
@@ -245,6 +259,9 @@ class DitooBleManager:
                     )
                     await self._send_locked(*protocol.build_datetime())
 
+                if self._reconnect_gen != gen:
+                    continue
+
                 self.status.state = "connected"
                 self.status.message = "Подключено к DitooPro-Light"
                 self.status.last_error = ""
@@ -254,6 +271,8 @@ class DitooBleManager:
                 if self.on_connected:
                     self.on_connected()
 
+                if self._reconnect_gen != gen:
+                    continue
                 await self._disconnect_event.wait()
             except asyncio.CancelledError:
                 break
@@ -267,14 +286,39 @@ class DitooBleManager:
             finally:
                 await self._close_client()
             if not self._stop_event.is_set():
+                if self._reconnect_gen != gen:
+                    self._wake_event.clear()
+                    backoff = 2.0
+                    continue
                 await self._wait_stop(min(backoff + random.uniform(0, 1.0), 20.0))
                 backoff = min(backoff * 1.5, 20.0)
 
     async def _wait_stop(self, seconds: float) -> None:
+        if self._stop_event.is_set():
+            return
+        if self._wake_event.is_set():
+            self._wake_event.clear()
+            return
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        wake_task = asyncio.create_task(self._wake_event.wait())
         try:
-            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
-        except TimeoutError:
-            pass
+            done, pending = await asyncio.wait(
+                (stop_task, wake_task),
+                timeout=seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if wake_task in done:
+                self._wake_event.clear()
+        except asyncio.CancelledError:
+            for task in (stop_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+            raise
 
     async def _query_firmware_locked(self) -> str:
         loop = asyncio.get_running_loop()
@@ -314,7 +358,7 @@ class DitooBleManager:
         except Exception:
             pass
 
-    async def send_animation(self, anim_bytes: bytes, inter_packet_delay: float = 0.04) -> bool:
+    async def send_animation(self, anim_bytes: bytes, inter_packet_delay: float = 0.05) -> bool:
         if not self.connected:
             self._last_anim_ok = False
             self._last_anim_superseded = False
@@ -342,8 +386,16 @@ class DitooBleManager:
                         return False
                     ok = await self._send_locked(op, payload, timeout=4.0)
                     if not ok and op == protocol.OP_ANIMATION and my_gen == self._upload_gen and self.connected:
-                        log.warning("Retrying animation packet %d/%d after ACK failure", idx + 1, len(cmds))
-                        await asyncio.sleep(inter_packet_delay)
+                        if self._use_wwr and self._can_write_resp:
+                            log.warning(
+                                "Retrying animation packet %d/%d after ACK failure (demoting WWR -> Write-With-Response)",
+                                idx + 1,
+                                len(cmds),
+                            )
+                            self._use_wwr = False
+                        else:
+                            log.warning("Retrying animation packet %d/%d after ACK failure", idx + 1, len(cmds))
+                        await asyncio.sleep(0.2)
                         if my_gen != self._upload_gen or not self.connected:
                             superseded = self.connected and my_gen != self._upload_gen
                             await self._abort_animation_locked()

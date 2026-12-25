@@ -12,6 +12,13 @@ if str(STUDIO_DIR) not in sys.path:
     sys.path.insert(0, str(STUDIO_DIR))
 
 import discover  # noqa: E402
+import discover_providers  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _mock_live_pixel_frames(monkeypatch: pytest.MonkeyPatch):
+    """Keep tests/test_discover.py 100% offline with zero live GitHub calls."""
+    monkeypatch.setattr(discover_providers, "load_pixel_frames", lambda _dir, refresh=False: ([], False))
 
 SAMPLE_ICONS = [
     {"codepoint": "1f43c", "tags": ["panda", "face"], "categories": ["Animals and Nature"]},
@@ -56,20 +63,26 @@ def _ids(data_dir: Path, q: str) -> set[str]:
     return {item["id"] for item in res["items"]}
 
 
+def _noto_ids(data_dir: Path, q: str) -> set[str]:
+    res = discover.search_catalog(data_dir, q=q, limit=48)
+    assert res["offline"] is False
+    return {item["id"] for item in res["items"] if item["source"] == "noto"}
+
+
 def test_animal_and_food_queries_are_isolated(catalog_dir: Path):
-    panda = _ids(catalog_dir, "панда")
+    panda = _noto_ids(catalog_dir, "панда")
     assert "noto:1f43c" in panda
     assert panda.isdisjoint({"noto:1f438", "noto:1f41d", "noto:1f995"})
 
-    coffee = _ids(catalog_dir, "кофе")
+    coffee = _noto_ids(catalog_dir, "кофе")
     assert "noto:2615" in coffee
     assert coffee.isdisjoint({"noto:1f355", "noto:1f369", "noto:1f370"})
 
     # No false prefix collision between "единорог" and broad food stem "ед".
-    unicorn = _ids(catalog_dir, "единорог")
+    unicorn = _noto_ids(catalog_dir, "единорог")
     assert unicorn == {"noto:1f984"}
 
-    broad_food = _ids(catalog_dir, "еда")
+    broad_food = _noto_ids(catalog_dir, "еда")
     assert {"noto:2615", "noto:1f355", "noto:1f369", "noto:1f370", "noto:1f375"} <= broad_food
     assert "noto:1f984" not in broad_food
 
@@ -79,32 +92,32 @@ def test_sailor_bratz_ghost_and_rain_queries(catalog_dir: Path):
     assert "pixel:moon" in sailor
     assert "pixel:guardiansailors" in sailor
 
-    bratz = _ids(catalog_dir, "братц")
+    bratz = _noto_ids(catalog_dir, "братц")
     assert {"noto:1f484", "noto:1f451", "noto:1f380", "noto:1f48d"} <= bratz
 
-    ghost = _ids(catalog_dir, "призрак")
+    ghost = _noto_ids(catalog_dir, "призрак")
     assert ghost == {"noto:1f47b"}
 
-    rain = _ids(catalog_dir, "дождь")
+    rain = _noto_ids(catalog_dir, "дождь")
     assert "noto:1f327" in rain
     assert rain.isdisjoint({"noto:1f308", "noto:1f525"})
 
 
 def test_style_and_new_russian_queries(catalog_dir: Path):
-    assert _ids(catalog_dir, "помада") == {"noto:1f484"}
-    assert _ids(catalog_dir, "бант") == {"noto:1f380"}
-    assert _ids(catalog_dir, "кольцо") == {"noto:1f48d"}
-    assert _ids(catalog_dir, "ангел") == {"noto:1f47c"}
-    assert _ids(catalog_dir, "череп") == {"noto:1f480"}
-    assert _ids(catalog_dir, "подарок") == {"noto:1f381"}
-    assert _ids(catalog_dir, "игры") == {"noto:1f3ae"}
-    assert _ids(catalog_dir, "чай") == {"noto:1f375"}
-    assert _ids(catalog_dir, "торт") == {"noto:1f370"}
-    assert _ids(catalog_dir, "пончик") == {"noto:1f369"}
-    assert _ids(catalog_dir, "мороженое") == set()
+    assert _noto_ids(catalog_dir, "помада") == {"noto:1f484"}
+    assert _noto_ids(catalog_dir, "бант") == {"noto:1f380"}
+    assert _noto_ids(catalog_dir, "кольцо") == {"noto:1f48d"}
+    assert _noto_ids(catalog_dir, "ангел") == {"noto:1f47c"}
+    assert _noto_ids(catalog_dir, "череп") == {"noto:1f480"}
+    assert _noto_ids(catalog_dir, "подарок") == {"noto:1f381"}
+    assert _noto_ids(catalog_dir, "игры") == {"noto:1f3ae"}
+    assert _noto_ids(catalog_dir, "чай") == {"noto:1f375"}
+    assert _noto_ids(catalog_dir, "торт") == {"noto:1f370"}
+    assert _noto_ids(catalog_dir, "пончик") == {"noto:1f369"}
+    assert _noto_ids(catalog_dir, "мороженое") == set()
 
     for phrase in ("хеллоу китти", "хэллоу китти"):
-        kitty = _ids(catalog_dir, phrase)
+        kitty = _noto_ids(catalog_dir, phrase)
         assert {"noto:1f431", "noto:1f380", "noto:1f497"} <= kitty
         assert "noto:1f355" not in kitty
 
@@ -131,10 +144,10 @@ def test_animals_category_excludes_plants_and_weather(tmp_path: Path):
     (tmp_path / "noto_catalog.json").write_text(json.dumps({"icons": icons}), encoding="utf-8")
 
     animals = discover.search_catalog(tmp_path, cat="animals", limit=48)
-    assert [it["title"] for it in animals["items"]] == ["Panda", "Frog"]
+    assert [it["title"] for it in animals["items"] if it["source"] == "noto"] == ["Panda", "Frog"]
 
     nature = discover.search_catalog(tmp_path, cat="nature", limit=48)
-    assert len(nature["items"]) == 14
+    assert len([it for it in nature["items"] if it["source"] == "noto"]) == 14
 
 
 def test_no_network_used_when_cache_fresh(catalog_dir: Path, monkeypatch: pytest.MonkeyPatch):
@@ -143,3 +156,50 @@ def test_no_network_used_when_cache_fresh(catalog_dir: Path, monkeypatch: pytest
 
     monkeypatch.setattr(discover, "_fetch_upstream_noto", _boom)
     assert "noto:1f339" in _ids(catalog_dir, "роза")
+
+
+def test_curated_ranking_pagination_and_pinned_urls(catalog_dir: Path):
+    # Every curated featured item uses an immutable SHA-pinned raw.githubusercontent.com URL
+    assert len(discover.CURATED_FEATURED) >= 50
+    for item in discover.CURATED_FEATURED:
+        assert item["url"].startswith("https://raw.githubusercontent.com/")
+        assert "/main/" not in item["url"] and "/master/" not in item["url"]
+        assert item.get("featured") is True
+
+    # Unfiltered cat="all": featured first -> non-smiley noto -> smiley noto -> legacy
+    page_all: list[dict] = []
+    offset = 0
+    total = None
+    while True:
+        res = discover.search_catalog(catalog_dir, cat="all", offset=offset, limit=24)
+        total = res["total"]
+        if not res["items"]:
+            break
+        page_all.extend(res["items"])
+        offset += len(res["items"])
+    assert len(page_all) == total
+    assert len({it["id"] for it in page_all}) == total
+
+    ranks = [discover._catalog_rank(it, demote_smileys=True)[0] for it in page_all]
+    assert ranks == sorted(ranks)
+    assert page_all[0]["id"] == "pf:jellyfish"
+    assert all(it.get("legacy") for it in page_all[-len(discover.LEGACY_PIXEL_ITEMS):])
+
+    # New categories & RU stems
+    for cat_id in ("neon", "space", "cozy", "retro"):
+        r = discover.search_catalog(catalog_dir, cat=cat_id, limit=48)
+        assert r["total"] >= 5
+    assert "pf:jellyfish" in _ids(catalog_dir, "медуза")
+    assert "pf:lofi-desk" in _ids(catalog_dir, "лоуфай")
+    assert "pf:spiral-galaxy" in _ids(catalog_dir, "галактика")
+    assert "lc:sauron" in _ids(catalog_dir, "саурон")
+
+
+def test_box_downscale_preserves_64px_single_pixel_star():
+    from PIL import Image
+    import media_import
+
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 255))
+    img.putpixel((21, 21), (255, 255, 255, 255))
+    rgb = media_import._crop_bbox_to_16x16_rgb(img, (0, 0, 64, 64))
+    assert any(c > 0 for c in rgb), "64x64 single-pixel star must survive BOX downscale to 16x16"

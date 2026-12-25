@@ -22,7 +22,9 @@ MATRIX_SIZE = 16
 PIXEL_COUNT = MATRIX_SIZE * MATRIX_SIZE
 MAX_FRAME_COLORS = 255
 DEFAULT_MAX_COLORS = 48
-MAX_ANIM_CHUNK = 180
+# Ditoo Pro firmware indexes OP_ANIMATION (0x8B) and OP_USER_DEFINE (0x8C) chunks by offset_id * 256.
+# BLE MTU transport chunking is handled separately in ble_manager._send_locked.
+MAX_ANIM_CHUNK = 256
 
 # Opcodes
 OP_SET_VOLUME = 0x08
