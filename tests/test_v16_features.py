@@ -1022,7 +1022,7 @@ def test_screen_off_toggle_saves_and_restores_previous_mode(tmp_path: Path):
     with TestClient(app) as client:
         headers = _csrf_headers(client)
 
-        # 1st click: turns screen off and remembers theme/sakura
+        # 1st click: sends all-black still + brightness 0 (NOT MODE_LIGHT white lamp!)
         r1 = client.post("/api/controls", json={"action": "screen_off"}, headers=headers)
         assert r1.status_code == 200
         d1 = r1.json()
@@ -1030,9 +1030,22 @@ def test_screen_off_toggle_saves_and_restores_previous_mode(tmp_path: Path):
         assert ctrl.settings.active_mode == "off"
         assert ctrl.settings.pre_off_mode == "theme"
         assert ctrl.settings.pre_off_id == "sakura"
-        assert sent_cmds[-1][0] == protocol.OP_SET_BOX_MODE
+        assert ctrl._last_brightness == 0
+        assert ctrl.current_preview == [["#000000"] * 256]
+        assert ("still", 768) in sent_frames
+        assert sent_cmds[-1] == (protocol.OP_SET_BRIGHTNESS, b"\x00")
+        assert all(op != protocol.OP_SET_BOX_MODE for op, _ in sent_cmds)
 
-        # 2nd click: turns screen back on, restores brightness + sakura theme
+        # Auto-brightness settings update while screen is off must NOT wake brightness
+        ctrl.settings.auto_brightness = True
+        sent_cmds.clear()
+        rs = client.post("/api/settings", json={"auto_brightness": True, "day_brightness": 80}, headers=headers)
+        assert rs.status_code == 200
+        assert sent_cmds == []
+        assert ctrl._last_brightness == 0
+        ctrl.settings.auto_brightness = False
+
+        # 2nd click: turns screen back on, restores brightness > 0 + sakura theme
         sent_cmds.clear()
         sent_frames.clear()
         r2 = client.post("/api/controls", json={"action": "screen_off"}, headers=headers)
@@ -1041,8 +1054,17 @@ def test_screen_off_toggle_saves_and_restores_previous_mode(tmp_path: Path):
         assert d2 == {"ok": True, "sent": True, "screen_off": False}
         assert ctrl.settings.active_mode == "theme"
         assert ctrl.settings.active_id == "sakura"
-        assert any(op == protocol.OP_SET_BRIGHTNESS for op, _ in sent_cmds)
+        assert any(op == protocol.OP_SET_BRIGHTNESS and payload != b"\x00" for op, payload in sent_cmds)
         assert sent_frames, "Expected theme frame to be pushed on screen_on"
+
+        # Applying a theme directly while _last_brightness == 0 auto-wakes brightness
+        ctrl._last_brightness = 0
+        sent_cmds.clear()
+        sent_frames.clear()
+        rt = client.post("/api/theme", json={"id": "sakura"}, headers=headers)
+        assert rt.status_code == 200
+        assert any(op == protocol.OP_SET_BRIGHTNESS and payload != b"\x00" for op, payload in sent_cmds)
+        assert ctrl._last_brightness == 65
 
         # Fallback to clock when pre_off_mode was empty/off/keep
         ctrl.settings.active_mode = "off"

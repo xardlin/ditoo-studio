@@ -362,8 +362,10 @@ def build_light(color: RgbColor, brightness: int = 70, effect: int = 0) -> tuple
     return OP_SET_BOX_MODE, bytes([MODE_LIGHT, r, g, b, max(0, min(100, int(brightness))), max(0, min(5, int(effect))), 1, 0, 0, 0])
 
 
-def build_screen_off(brightness: int = 50) -> tuple[int, bytes]:
-    return OP_SET_BOX_MODE, bytes([MODE_LIGHT, 0, 0, 0, max(0, min(100, int(brightness))), 0, 0, 0, 0, 0])
+def build_screen_off(brightness: int = 0) -> tuple[int, bytes]:  # noqa: ARG001
+    # Ditoo Pro FW 306001 treats MODE_LIGHT (0x45 0x01) with effect=0 as white lamp mode;
+    # set hardware brightness to 0 (paired with an all-black frame in server.apply_screen_off).
+    return build_brightness(0)
 
 
 def build_visualizer(index: int = 0) -> tuple[int, bytes]:

@@ -177,11 +177,14 @@ class StudioController:
             return
         self.settings.preferred_address = self.ble.status.device_address or self.settings.preferred_address
         save_settings(self.settings_path, self.settings)
+        mode = self.settings.active_mode
+        if mode == "off":
+            await self.apply_screen_off()
+            return
         br = scheduled_brightness(self.settings)
         await self.ble.send_command(*protocol.build_brightness(br))
         self._last_brightness = br
         await self.refresh_weather(force=False)
-        mode = self.settings.active_mode
         if mode in ("theme", "theme_mix", "favorites_mix", "media", "playlist", "weather"):
             if self._restore_fail_count >= 2:
                 self._mix_paused = True
@@ -240,8 +243,24 @@ class StudioController:
             await self.ble.send_command(*protocol.build_vj(idx))
         elif mode == "keep":
             return
-        elif mode == "off":
-            await self.ble.send_command(*protocol.build_screen_off(br))
+
+    async def _ensure_screen_awake(self) -> None:
+        if self._last_brightness == 0 and self.ble.connected:
+            br = scheduled_brightness(self.settings)
+            if await self.ble.send_command(*protocol.build_brightness(br)):
+                self._last_brightness = br
+
+    async def apply_screen_off(self) -> bool:
+        """Blank the Ditoo Pro matrix with an all-black frame + hardware brightness 0."""
+        self.current_preview = [["#000000"] * 256]
+        self.current_delay_ms = 200
+        if not self.ble.connected:
+            return False
+        sent_still = await self.ble.send_still(bytes(768))
+        sent_br = await self.ble.send_command(*protocol.build_screen_off())
+        if sent_br:
+            self._last_brightness = 0
+        return bool(sent_still or sent_br)
 
     async def restore_after_screen_off(self) -> bool:
         """Turn the display back on, restoring the mode/item active before screen_off."""
@@ -305,6 +324,7 @@ class StudioController:
         self.current_delay_ms = frames[0][1] if frames else 200
         if not self.ble.connected:
             return False
+        await self._ensure_screen_awake()
         if len(frames) == 1:
             return await self.ble.send_still(frames[0][0])
         anim = protocol.encode_animation_frames(frames)
@@ -368,6 +388,7 @@ class StudioController:
         self.current_delay_ms = max(40, int(item_meta.get("avg_ms") or 140))
         if not self.ble.connected:
             return False
+        await self._ensure_screen_awake()
         sent = await self.ble.send_animation(anim)
         if sent:
             self._reset_restore_breaker()
@@ -474,7 +495,7 @@ class StudioController:
         elif mode == "off":
             self.settings.active_mode = "off"
             save_settings(self.settings_path, self.settings)
-            await self.ble.send_command(*protocol.build_screen_off(self.settings.brightness))
+            await self.apply_screen_off()
 
     async def _restore_saved_after_np(self) -> None:
         saved_mode = self._np_saved_mode
@@ -568,7 +589,7 @@ class StudioController:
                 await asyncio.sleep(5)
                 if not self.ble.connected:
                     continue
-                if self.settings.auto_brightness:
+                if self.settings.auto_brightness and self.settings.active_mode != "off":
                     br = scheduled_brightness(self.settings)
                     if br != self._last_brightness:
                         await self.ble.send_command(*protocol.build_brightness(br))
@@ -1214,6 +1235,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             ctrl._suppress_now_playing_on_manual()
             ctrl.settings.active_mode = "native_clock"
             save_settings(ctrl.settings_path, ctrl.settings)
+            await ctrl._ensure_screen_awake()
             sent = await ctrl.ble.send_command(*protocol.build_clock(idx, col, True, True, True, True))
             return JSONResponse({"ok": True, "sent": sent})
         sent = await ctrl.apply_clock(style, force=True)
@@ -1271,13 +1293,16 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             elif action == "nightlight":
                 col = hex_to_rgb(str(body.get("color", "#ff9b54")))
                 br = max(5, min(100, int(body.get("brightness", 35))))
+                await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_light(col, br, 0))
             elif action == "visualizer":
                 idx = max(0, min(11, int(body.get("index", 0))))
+                await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_visualizer(idx))
             elif action == "countdown":
                 mins = max(0, min(59, int(body.get("minutes", 25))))
                 on = bool(body.get("on", True))
+                await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_countdown(mins, 0, on))
             elif action == "screen_on" or (action == "screen_off" and ctrl.settings.active_mode == "off"):
                 sent = await ctrl.restore_after_screen_off()
@@ -1289,7 +1314,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                     ctrl.settings.pre_off_id = ctrl.settings.active_id
                 ctrl.settings.active_mode = "off"
                 save_settings(ctrl.settings_path, ctrl.settings)
-                sent = await ctrl.ble.send_command(*protocol.build_screen_off(ctrl.settings.brightness))
+                sent = await ctrl.apply_screen_off()
                 return JSONResponse({"ok": True, "sent": sent, "screen_off": True})
             elif action == "reconnect":
                 ctrl._reset_restore_breaker()
@@ -1365,7 +1390,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             await ctrl._restore_saved_after_np()
         if ctrl.settings.city != old_city:
             await ctrl.refresh_weather(force=True)
-        if ctrl.settings.auto_brightness and ctrl.ble.connected:
+        if ctrl.settings.auto_brightness and ctrl.settings.active_mode != "off" and ctrl.ble.connected:
             br = scheduled_brightness(ctrl.settings)
             await ctrl.ble.send_command(*protocol.build_brightness(br))
             ctrl._last_brightness = br
@@ -1528,6 +1553,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             ctrl.settings.active_mode = "slot"
             ctrl.settings.active_id = str(slot)
             save_settings(ctrl.settings_path, ctrl.settings)
+            await ctrl._ensure_screen_awake()
             sent = True
             for cmd_op, payload in protocol.build_show_slot(slot):
                 sent = await ctrl.ble.send_command(cmd_op, payload) and sent
@@ -1582,11 +1608,13 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "cloud"
                 save_settings(ctrl.settings_path, ctrl.settings)
+                await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_cloud_channel())
             elif kind == "custom_channel":
                 ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "custom_channel"
                 save_settings(ctrl.settings_path, ctrl.settings)
+                await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_custom_channel())
             elif kind == "vj":
                 idx = max(0, min(15, int(body.get("index", 0))))
@@ -1594,6 +1622,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 ctrl.settings.active_mode = "vj"
                 ctrl.settings.active_id = str(idx)
                 save_settings(ctrl.settings_path, ctrl.settings)
+                await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_vj(idx))
             else:
                 return JSONResponse({"error": f"Unknown mode: {kind}"}, status_code=400)
