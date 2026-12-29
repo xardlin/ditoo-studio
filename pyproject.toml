@@ -1,0 +1,3 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["out", "dist", "build_deps", "versions", ".venv", "data", "state", "logs", "tmp", "graphify-out"]

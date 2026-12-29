@@ -15,3 +15,4 @@ build_deps/
 *.tmp
 *.key
 bootstrap/uv.exe
+graphify-out/

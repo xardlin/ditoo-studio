@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import uuid
 from io import BytesIO
@@ -344,51 +345,58 @@ class MediaLibrary:
         self.index_path = data_dir / "library.json"
         self.seed_state_path = data_dir / ".seeded_gifs.json"
         self.items_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._items: dict[str, dict] = {}
         self._load()
         if seed_dir is not None and seed_dir.exists():
             self._seed_from_dir(seed_dir)
 
+    def _tmp_path(self, path: Path) -> Path:
+        return path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
     def _seed_from_dir(self, seed_dir: Path) -> None:
-        seeded: list[str] = []
-        if self.seed_state_path.exists():
-            try:
-                raw = json.loads(self.seed_state_path.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    seeded = [str(x) for x in raw]
-            except Exception:
-                seeded = []
-        seeded_set = set(seeded)
-        changed = False
-        for path in sorted(seed_dir.glob("*.gif")):
-            if path.name in seeded_set:
-                continue
-            try:
-                self.add(path.read_bytes(), path.name)
-                seeded.append(path.name)
-                seeded_set.add(path.name)
-                changed = True
-            except Exception:
-                continue
-        if changed:
-            tmp = self.seed_state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(seeded, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(self.seed_state_path)
+        with self._lock:
+            seeded: list[str] = []
+            if self.seed_state_path.exists():
+                try:
+                    raw = json.loads(self.seed_state_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, list):
+                        seeded = [str(x) for x in raw]
+                except Exception:
+                    seeded = []
+            seeded_set = set(seeded)
+            changed = False
+            for path in sorted(seed_dir.glob("*.gif")):
+                if path.name in seeded_set:
+                    continue
+                try:
+                    self.add(path.read_bytes(), path.name)
+                    seeded.append(path.name)
+                    seeded_set.add(path.name)
+                    changed = True
+                except Exception:
+                    continue
+            if changed:
+                tmp = self._tmp_path(self.seed_state_path)
+                tmp.write_text(json.dumps(seeded, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, self.seed_state_path)
 
     def _load(self) -> None:
-        if not self.index_path.exists():
-            return
-        try:
-            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._items = raw
-        except Exception:
-            self._items = {}
+        with self._lock:
+            if not self.index_path.exists():
+                return
+            try:
+                raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._items = raw
+            except Exception:
+                self._items = {}
 
     def _save(self) -> None:
-        tmp = self.index_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._items, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.index_path)
+        with self._lock:
+            tmp = self._tmp_path(self.index_path)
+            tmp.write_text(json.dumps(self._items, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.index_path)
 
     def add(
         self,
@@ -402,16 +410,17 @@ class MediaLibrary:
         replace: bool = False,
     ) -> dict:
         key = (source_key or "").strip()
-        existing: dict | None = None
-        if key:
-            for item in self._items.values():
-                if item.get("source_key") == key:
-                    existing = item
-                    break
-            if existing is not None and not replace:
-                if (self.items_dir / f"{existing['id']}.d16").exists():
-                    return existing
-                existing = None
+        with self._lock:
+            existing: dict | None = None
+            if key:
+                for item in self._items.values():
+                    if item.get("source_key") == key:
+                        existing = item
+                        break
+                if existing is not None and not replace:
+                    if (self.items_dir / f"{existing['id']}.d16").exists():
+                        return dict(existing)
+                    existing = None
         frames = convert_upload_to_frames(
             raw,
             filename,
@@ -424,117 +433,133 @@ class MediaLibrary:
         delays = [d for _, d in used_frames]
         preview = [rgb_to_hex_list(rgb) for rgb, _ in used_frames]
         preview_json = json.dumps(preview, separators=(",", ":"))
-        if replace and existing is not None:
-            eid = str(existing["id"])
-            anim_path = self.items_dir / f"{eid}.d16"
-            preview_path = self.items_dir / f"{eid}.preview.json"
-            anim_tmp = self.items_dir / f"{eid}.d16.tmp"
-            preview_tmp = self.items_dir / f"{eid}.preview.json.tmp"
-            old_meta = dict(existing)
-            old_anim = anim_path.read_bytes() if anim_path.exists() else None
-            old_preview = preview_path.read_bytes() if preview_path.exists() else None
-            replaced_preview = False
-            replaced_anim = False
-            try:
-                anim_tmp.write_bytes(anim_bytes)
-                preview_tmp.write_text(preview_json, encoding="utf-8")
-                os.replace(preview_tmp, preview_path)
-                replaced_preview = True
-                os.replace(anim_tmp, anim_path)
-                replaced_anim = True
-                if (filename or "").strip():
-                    existing["name"] = _safe_name(filename)
-                existing["frame_count"] = len(used_frames)
-                existing["avg_ms"] = int(sum(delays) / len(delays))
-                existing["delays_ms"] = delays
-                existing["thumb"] = preview[0]
-                existing["created_at"] = time.time()
-                self._save()
-                return existing
-            except Exception:
-                existing.clear()
-                existing.update(old_meta)
-                if replaced_preview:
-                    try:
-                        if old_preview is not None:
-                            preview_tmp.write_bytes(old_preview)
-                            os.replace(preview_tmp, preview_path)
-                        else:
-                            preview_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                if replaced_anim:
-                    try:
-                        if old_anim is not None:
-                            anim_tmp.write_bytes(old_anim)
-                            os.replace(anim_tmp, anim_path)
-                        else:
-                            anim_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                raise
-            finally:
-                for tmp in (anim_tmp, preview_tmp):
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-        item_id = uuid.uuid4().hex[:10]
-        anim_path = self.items_dir / f"{item_id}.d16"
-        anim_path.write_bytes(anim_bytes)
-        entry = {
-            "id": item_id,
-            "name": _safe_name(filename),
-            "frame_count": len(used_frames),
-            "avg_ms": int(sum(delays) / len(delays)),
-            "in_playlist": True,
-            "created_at": time.time(),
-            "delays_ms": delays,
-            "thumb": preview[0],
-            "source_key": key,
-        }
-        (self.items_dir / f"{item_id}.preview.json").write_text(
-            preview_json, encoding="utf-8"
-        )
-        self._items[item_id] = entry
-        self._save()
-        return entry
+        with self._lock:
+            if replace and key:
+                existing = next((it for it in self._items.values() if it.get("source_key") == key), None)
+            else:
+                existing = None
+            if replace and existing is not None:
+                eid = str(existing["id"])
+                anim_path = self.items_dir / f"{eid}.d16"
+                preview_path = self.items_dir / f"{eid}.preview.json"
+                anim_tmp = self._tmp_path(anim_path)
+                preview_tmp = self._tmp_path(preview_path)
+                old_meta = dict(existing)
+                old_anim = anim_path.read_bytes() if anim_path.exists() else None
+                old_preview = preview_path.read_bytes() if preview_path.exists() else None
+                replaced_preview = False
+                replaced_anim = False
+                try:
+                    anim_tmp.write_bytes(anim_bytes)
+                    preview_tmp.write_text(preview_json, encoding="utf-8")
+                    os.replace(preview_tmp, preview_path)
+                    replaced_preview = True
+                    os.replace(anim_tmp, anim_path)
+                    replaced_anim = True
+                    if (filename or "").strip():
+                        existing["name"] = _safe_name(filename)
+                    existing["frame_count"] = len(used_frames)
+                    existing["avg_ms"] = int(sum(delays) / len(delays))
+                    existing["delays_ms"] = delays
+                    existing["thumb"] = preview[0]
+                    existing["created_at"] = time.time()
+                    self._save()
+                    return dict(existing)
+                except Exception:
+                    existing.clear()
+                    existing.update(old_meta)
+                    if replaced_preview:
+                        try:
+                            if old_preview is not None:
+                                preview_tmp.write_bytes(old_preview)
+                                os.replace(preview_tmp, preview_path)
+                            else:
+                                preview_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    if replaced_anim:
+                        try:
+                            if old_anim is not None:
+                                anim_tmp.write_bytes(old_anim)
+                                os.replace(anim_tmp, anim_path)
+                            else:
+                                anim_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
+                finally:
+                    for tmp in (anim_tmp, preview_tmp):
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            item_id = uuid.uuid4().hex[:10]
+            anim_path = self.items_dir / f"{item_id}.d16"
+            anim_path.write_bytes(anim_bytes)
+            entry = {
+                "id": item_id,
+                "name": _safe_name(filename),
+                "frame_count": len(used_frames),
+                "avg_ms": int(sum(delays) / len(delays)),
+                "in_playlist": True,
+                "created_at": time.time(),
+                "delays_ms": delays,
+                "thumb": preview[0],
+                "source_key": key,
+            }
+            (self.items_dir / f"{item_id}.preview.json").write_text(
+                preview_json, encoding="utf-8"
+            )
+            self._items[item_id] = entry
+            self._save()
+            return dict(entry)
 
     def list(self) -> list[dict]:
-        return sorted(self._items.values(), key=lambda x: x.get("created_at", 0), reverse=True)
+        with self._lock:
+            return [dict(x) for x in sorted(self._items.values(), key=lambda x: x.get("created_at", 0), reverse=True)]
+
+    def get_item_meta(self, item_id: str) -> dict | None:
+        with self._lock:
+            item = self._items.get(item_id)
+            return dict(item) if item is not None else None
 
     def get_anim_bytes(self, item_id: str) -> bytes | None:
-        if item_id not in self._items:
-            return None
-        path = self.items_dir / f"{item_id}.d16"
-        return path.read_bytes() if path.exists() else None
+        with self._lock:
+            if item_id not in self._items:
+                return None
+            path = self.items_dir / f"{item_id}.d16"
+            return path.read_bytes() if path.exists() else None
 
     def get_preview(self, item_id: str) -> list[list[str]]:
-        path = self.items_dir / f"{item_id}.preview.json"
-        if not path.exists():
-            return []
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return []
+        with self._lock:
+            path = self.items_dir / f"{item_id}.preview.json"
+            if not path.exists():
+                return []
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return []
 
     def set_playlist(self, item_id: str, enabled: bool) -> bool:
-        if item_id not in self._items:
-            return False
-        self._items[item_id]["in_playlist"] = bool(enabled)
-        self._save()
-        return True
+        with self._lock:
+            if item_id not in self._items:
+                return False
+            self._items[item_id]["in_playlist"] = bool(enabled)
+            self._save()
+            return True
 
     def delete(self, item_id: str) -> bool:
-        if item_id not in self._items:
-            return False
-        self._items.pop(item_id, None)
-        for suffix in (".d16", ".preview.json"):
-            p = self.items_dir / f"{item_id}{suffix}"
-            if p.exists():
-                p.unlink(missing_ok=True)
-        self._save()
-        return True
+        with self._lock:
+            if item_id not in self._items:
+                return False
+            self._items.pop(item_id, None)
+            for suffix in (".d16", ".preview.json"):
+                p = self.items_dir / f"{item_id}{suffix}"
+                if p.exists():
+                    p.unlink(missing_ok=True)
+            self._save()
+            return True
 
     def playlist_ids(self) -> list[str]:
-        return [it["id"] for it in self.list() if it.get("in_playlist")]
+        with self._lock:
+            return [it["id"] for it in sorted(self._items.values(), key=lambda x: x.get("created_at", 0), reverse=True) if it.get("in_playlist")]

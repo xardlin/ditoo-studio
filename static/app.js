@@ -420,7 +420,7 @@ async function saveSettings() {
       morning_theme_id: $("morningTheme")?.value || pendingSceneThemes.morning || "sakura",
       day_theme_id: $("dayTheme")?.value || pendingSceneThemes.day || "cat",
       evening_theme_id: $("eveningTheme")?.value || pendingSceneThemes.evening || "fireplace",
-      night_theme_id: $("nightTheme")?.value || pendingSceneThemes.night || "moon_stars",
+      night_theme_id: $("nightTheme")?.value || pendingSceneThemes.night || "starry",
       special_dates_enabled: Boolean($("specialDatesToggle")?.checked),
     };
     await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
@@ -454,7 +454,7 @@ function wireEvents() {
     const v = Number($("brightnessRange").value);
     $("brightnessVal").textContent = `${v}%`;
     clearTimeout(brTimer);
-    brTimer = setTimeout(() => api("/api/controls", { method: "POST", body: JSON.stringify({ action: "brightness", value: v }) }), 140);
+    brTimer = setTimeout(() => api("/api/controls", { method: "POST", body: JSON.stringify({ action: "brightness", value: v }) }).catch((e) => toast(e.message || "Ошибка яркости")), 140);
   };
   ["autoBright", "dayBr", "eveBr", "nightBr", "plInterval"].forEach((id) => {
     $(id).onchange = saveSettings;
@@ -463,26 +463,34 @@ function wireEvents() {
   $("sendTextBtn").onclick = async () => {
     const text = $("marqueeText").value.trim();
     if (!text) return toast("Введите текст");
-    await api("/api/text", { method: "POST", body: JSON.stringify({ text, color: $("marqueeColor").value }) });
-    $("activeLabel").textContent = `✍️ ${text}`;
-    toast("Бегущая строка отправлена");
-    refreshStatus();
+    try {
+      await api("/api/text", { method: "POST", body: JSON.stringify({ text, color: $("marqueeColor").value }) });
+      $("activeLabel").textContent = `✍️ ${text}`;
+      toast("Бегущая строка отправлена");
+      refreshStatus();
+    } catch (e) { toast(e.message || "Не удалось отправить текст"); }
   };
   $("nightlightBtn").onclick = async () => {
-    await api("/api/controls", { method: "POST", body: JSON.stringify({ action: "nightlight", color: $("nightColor").value, brightness: Number($("brightnessRange").value) }) });
-    toast("Включён ночник");
+    try {
+      await api("/api/controls", { method: "POST", body: JSON.stringify({ action: "nightlight", color: $("nightColor").value, brightness: Number($("brightnessRange").value) }) });
+      toast("Включён ночник");
+    } catch (e) { toast(e.message || "Не удалось включить ночник"); }
   };
   $("weatherSceneBtn").onclick = async () => {
-    await api("/api/weather", { method: "POST" });
-    $("activeLabel").textContent = "🌤️ Сцена по погоде";
-    toast("Включена сцена по погоде");
-    refreshStatus();
+    try {
+      await api("/api/weather", { method: "POST" });
+      $("activeLabel").textContent = "🌤️ Сцена по погоде";
+      toast("Включена сцена по погоде");
+      refreshStatus();
+    } catch (e) { toast(e.message || "Не удалось включить сцену по погоде"); }
   };
   $("themeMixBtn").onclick = async () => {
-    await api("/api/themes/mix", { method: "POST" });
-    $("activeLabel").textContent = "🔀 Микс живых тем";
-    toast("Микс всех живых тем запущен!");
-    refreshStatus();
+    try {
+      await api("/api/themes/mix", { method: "POST" });
+      $("activeLabel").textContent = "🔀 Микс живых тем";
+      toast("Микс всех живых тем запущен!");
+      refreshStatus();
+    } catch (e) { toast(e.message || "Не удалось запустить микс тем"); }
   };
   const themeSearch = $("themeSearch");
   if (themeSearch) {
@@ -514,46 +522,56 @@ function wireEvents() {
     };
   });
   $("startPlaylistBtn").onclick = async () => {
-    await saveSettings();
-    await api("/api/playlist/start", { method: "POST" });
-    $("activeLabel").textContent = "▶ Плейлист";
-    toast("Плейлист запущен");
-    refreshStatus();
+    try {
+      await saveSettings();
+      await api("/api/playlist/start", { method: "POST" });
+      $("activeLabel").textContent = "▶ Плейлист";
+      toast("Плейлист запущен");
+      refreshStatus();
+    } catch (e) { toast(e.message || "Не удалось запустить плейлист"); }
   };
   document.querySelectorAll("[data-action]").forEach((btn) => {
     btn.onclick = async () => {
-      const action = btn.dataset.action;
-      const res = await api("/api/controls", { method: "POST", body: JSON.stringify({ action, value: "next" }) });
-      if (action === "screen_off") {
-        const isOff = Boolean(res && res.screen_off);
-        syncScreenOffBtn(isOff);
-        toast(isOff ? "Экран выключен" : "Экран включён");
-      } else {
-        toast("Готово");
-      }
-      refreshStatus();
+      try {
+        const action = btn.dataset.action;
+        const res = await api("/api/controls", { method: "POST", body: JSON.stringify({ action, value: "next" }) });
+        if (action === "screen_off") {
+          const isOff = Boolean(res && res.screen_off);
+          syncScreenOffBtn(isOff);
+          toast(isOff ? "Экран выключен" : "Экран включён");
+        } else {
+          toast("Готово");
+        }
+        refreshStatus();
+      } catch (e) { toast(e.message || "Ошибка команды"); }
     };
   });
   document.querySelectorAll("[data-viz]").forEach((btn) => {
     btn.onclick = async () => {
-      await api("/api/controls", { method: "POST", body: JSON.stringify({ action: "visualizer", index: Number(btn.dataset.viz) }) });
-      toast("Эквалайзер включён");
+      try {
+        await api("/api/controls", { method: "POST", body: JSON.stringify({ action: "visualizer", index: Number(btn.dataset.viz) }) });
+        toast("Эквалайзер включён");
+      } catch (e) { toast(e.message || "Ошибка эквалайзера"); }
     };
   });
   document.querySelectorAll("[data-timer]").forEach((btn) => {
     btn.onclick = async () => {
-      const m = Number(btn.dataset.timer);
-      await api("/api/controls", { method: "POST", body: JSON.stringify({ action: "countdown", minutes: m, on: m > 0 }) });
-      toast(m > 0 ? `Таймер на ${m} мин` : "Таймер остановлен");
+      try {
+        const m = Number(btn.dataset.timer);
+        await api("/api/controls", { method: "POST", body: JSON.stringify({ action: "countdown", minutes: m, on: m > 0 }) });
+        toast(m > 0 ? `Таймер на ${m} мин` : "Таймер остановлен");
+      } catch (e) { toast(e.message || "Ошибка таймера"); }
     };
   });
   document.querySelectorAll("[data-clock]").forEach((btn) => {
     btn.onclick = async () => {
-      const style = btn.dataset.clock;
-      await api("/api/clock", { method: "POST", body: JSON.stringify({ style, native_index: 0, color: "#ff99cc" }) });
-      $("activeLabel").textContent = btn.textContent;
-      toast(`Часы: ${btn.textContent}`);
-      refreshStatus();
+      try {
+        const style = btn.dataset.clock;
+        await api("/api/clock", { method: "POST", body: JSON.stringify({ style, native_index: 0, color: "#ff99cc" }) });
+        $("activeLabel").textContent = btn.textContent;
+        toast(`Часы: ${btn.textContent}`);
+        refreshStatus();
+      } catch (e) { toast(e.message || "Не удалось включить часы"); }
     };
   });
   const dz = $("dropZone");
@@ -680,11 +698,14 @@ function initPainter() {
   $("paintFillBtn").onclick = () => { px.fill(color); redraw(); };
   $("paintClearBtn").onclick = () => { px.fill("#000000"); redraw(); };
   const submitPaint = async (save) => {
-    const res = await api("/api/paint", { method: "POST", body: JSON.stringify({ pixels: px, save, name: $("paintName").value.trim() || "рисунок" }) });
-    setPreview([px.slice()], 500);
-    $("activeLabel").textContent = "🎨 Мой рисунок";
-    toast(save ? "Сохранено и показано на колонке!" : "Рисунок отправлен на колонку!");
-    if (save && res.item) loadMedia();
+    const sentPx = px.slice();
+    try {
+      const res = await api("/api/paint", { method: "POST", body: JSON.stringify({ pixels: sentPx, save, name: $("paintName").value.trim() || "рисунок" }) });
+      setPreview([sentPx], 500);
+      $("activeLabel").textContent = "🎨 Мой рисунок";
+      toast(save ? "Сохранено и показано на колонке!" : "Рисунок отправлен на колонку!");
+      if (save && res.item) loadMedia();
+    } catch (e) { toast(e.message || "Не удалось отправить рисунок"); }
   };
   $("paintSendBtn").onclick = () => submitPaint(false);
   $("paintSaveBtn").onclick = () => submitPaint(true);
@@ -692,14 +713,22 @@ function initPainter() {
 }
 
 async function fetchDiagnostics(download = false) {
-  const res = await api("/api/diagnostics");
+  let res;
+  try {
+    res = await api("/api/diagnostics");
+  } catch (e) {
+    toast(e.message || "Не удалось получить диагностику");
+    return;
+  }
   const report = res.report || "";
   if (download) {
     const blob = new Blob([report], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `ditoo-diagnostics-v${res.version || "1.0"}.txt`;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast("Отчёт сохранён — отправьте его в @Divolesyabot");
     return;
   }
@@ -747,8 +776,10 @@ function initHardware() {
   }
   document.querySelectorAll("[data-slot-show]").forEach((b) => {
     b.onclick = async () => {
-      await api("/api/slot", { method: "POST", body: JSON.stringify({ op: "show", slot: Number(b.dataset.slotShow) }) });
-      toast(`Показан слот ${Number(b.dataset.slotShow) + 1}`);
+      try {
+        await api("/api/slot", { method: "POST", body: JSON.stringify({ op: "show", slot: Number(b.dataset.slotShow) }) });
+        toast(`Показан слот ${Number(b.dataset.slotShow) + 1}`);
+      } catch (e) { toast(e.message || "Не удалось открыть слот"); }
     };
   });
   document.querySelectorAll("[data-hw]").forEach((b) => {
@@ -773,13 +804,13 @@ function initHardware() {
       } catch (e) { toast(e.message); }
     };
   });
-  if ($("nativeClockBtn")) $("nativeClockBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "native_clock", index: Number(nc.value), color: "#ff99cc" }) }).then(() => toast(`Встроенные часы #${nc.value}`));
-  if ($("vizBtn")) $("vizBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "visualizer", index: Number(vs.value) }) }).then(() => toast(`Эквалайзер #${vs.value}`));
-  if ($("vjBtn")) $("vjBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "vj", index: Number(vj.value) }) }).then(() => toast(`VJ #${vj.value}`));
-  if ($("sleepStartBtn")) $("sleepStartBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "sleep_aid", sound_mode: Number(ss.value), minutes: 30, on: true }) }).then(() => toast("Режим сна включён (30 мин)"));
-  if ($("sleepStopBtn")) $("sleepStopBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "sleep_aid", sound_mode: 0, minutes: 30, on: false }) }).then(() => toast("Режим сна выключен"));
-  if ($("gameStartBtn")) $("gameStartBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "game", id: Number(gs.value) }) }).then(() => toast(`Игра: ${games[Number(gs.value) - 1]}`));
-  if ($("gameExitBtn")) $("gameExitBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "game", id: 0 }) }).then(() => toast("Выход из игры"));
+  if ($("nativeClockBtn")) $("nativeClockBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "native_clock", index: Number(nc.value), color: "#ff99cc" }) }).then(() => toast(`Встроенные часы #${nc.value}`)).catch((e) => toast(e.message || "Ошибка команды"));
+  if ($("vizBtn")) $("vizBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "visualizer", index: Number(vs.value) }) }).then(() => toast(`Эквалайзер #${vs.value}`)).catch((e) => toast(e.message || "Ошибка команды"));
+  if ($("vjBtn")) $("vjBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "vj", index: Number(vj.value) }) }).then(() => toast(`VJ #${vj.value}`)).catch((e) => toast(e.message || "Ошибка команды"));
+  if ($("sleepStartBtn")) $("sleepStartBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "sleep_aid", sound_mode: Number(ss.value), minutes: 30, on: true }) }).then(() => toast("Режим сна включён (30 мин)")).catch((e) => toast(e.message || "Ошибка команды"));
+  if ($("sleepStopBtn")) $("sleepStopBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "sleep_aid", sound_mode: 0, minutes: 30, on: false }) }).then(() => toast("Режим сна выключен")).catch((e) => toast(e.message || "Ошибка команды"));
+  if ($("gameStartBtn")) $("gameStartBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "game", id: Number(gs.value) }) }).then(() => toast(`Игра: ${games[Number(gs.value) - 1]}`)).catch((e) => toast(e.message || "Ошибка команды"));
+  if ($("gameExitBtn")) $("gameExitBtn").onclick = () => api("/api/hardware", { method: "POST", body: JSON.stringify({ kind: "game", id: 0 }) }).then(() => toast("Выход из игры")).catch((e) => toast(e.message || "Ошибка команды"));
 }
 
 const DISCOVER_LIMIT = 18;
@@ -1800,7 +1831,7 @@ function syncSceneThemeVisibility() {
 
 function applyInitialNewSettings(s, st) {
   if ($("autoScenesToggle")) $("autoScenesToggle").checked = Boolean(s.auto_scenes);
-  const defaults = { morning: [7, "clock", "sakura"], day: [10, "favorites_mix", "cat"], evening: [19, "theme", "fireplace"], night: [23, "off", "moon_stars"] };
+  const defaults = { morning: [7, "clock", "sakura"], day: [10, "favorites_mix", "cat"], evening: [19, "theme", "fireplace"], night: [23, "off", "starry"] };
   for (const slot of SCENE_SLOTS) {
     const [h, m, tid] = defaults[slot];
     if ($(`${slot}Start`)) $(`${slot}Start`).value = s[`${slot}_start`] ?? h;

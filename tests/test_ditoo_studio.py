@@ -207,14 +207,14 @@ def test_release_verification_and_zip_slip(tmp_path: Path):
     bad_sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
     try:
         verify_release.verify_manifest(mb, bad_sig, pubkey_hex=pub_hex)
-        assert False, "Expected VerificationError"
+        raise AssertionError("Expected VerificationError")
     except verify_release.VerificationError:
         pass
 
     # Downgrade rejected
     try:
         verify_release.verify_manifest(mb, sig, pubkey_hex=pub_hex, min_sequence=5)
-        assert False, "Expected downgrade rejection"
+        raise AssertionError("Expected downgrade rejection")
     except verify_release.VerificationError:
         pass
 
@@ -229,7 +229,7 @@ def test_release_verification_and_zip_slip(tmp_path: Path):
         zf.writestr("../escape.txt", "boom")
     try:
         verify_release.safe_extract_zip(evil_zip, tmp_path / "extract_evil")
-        assert False, "Expected zip-slip rejection"
+        raise AssertionError("Expected zip-slip rejection")
     except verify_release.VerificationError:
         pass
 
@@ -446,7 +446,7 @@ def test_p1_empty_playlist_interval_bleak_503_and_waiter_cleanup(tmp_path: Path,
         monkeypatch.setattr(mgr, "_send_locked", _boom)
         try:
             await mgr._query_firmware_locked()
-            assert False, "Expected BleakError"
+            raise AssertionError("Expected BleakError")
         except BleakError:
             pass
         assert mgr._reply_waiters == []
@@ -480,7 +480,7 @@ def test_p1_empty_playlist_interval_bleak_503_and_waiter_cleanup(tmp_path: Path,
     )
     try:
         server._resolve_public_ip("https://nat64.example/a.gif")
-        assert False, "Expected ValueError for NAT64"
+        raise AssertionError("Expected ValueError for NAT64")
     except ValueError:
         pass
 
@@ -714,7 +714,7 @@ def test_media_import_sampling_union_bbox_budget_and_dedupe(tmp_path: Path, monk
     monkeypatch.setattr(media_import, "MAX_BLE_ANIM_BYTES", 100)
     try:
         lib.add(nbuf.getvalue(), "too_big.gif")
-        assert False, "Expected ValueError for oversized BLE animation"
+        raise AssertionError("Expected ValueError for oversized BLE animation")
     except ValueError as exc:
         assert "Слишком большая" in str(exc)
 
@@ -809,7 +809,7 @@ def test_discover_install_and_favorite_routes(tmp_path: Path, monkeypatch):
     # Exact-host allowlist rejects suffix/prefix spoofing
     try:
         server._resolve_public_ip("https://evil-fonts.gstatic.com/a.gif", allowed_hosts=server.ALLOWED_DISCOVER_HOSTS)
-        assert False, "Expected ValueError for evil-fonts.gstatic.com"
+        raise AssertionError("Expected ValueError for evil-fonts.gstatic.com")
     except ValueError:
         pass
 

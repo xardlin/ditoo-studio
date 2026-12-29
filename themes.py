@@ -318,7 +318,7 @@ def render_rain() -> list[tuple[bytes, int]]:
         cv.rect(3, 2, 10, 3, (120, 138, 168))
         cv.rect(5, 1, 6, 1, (150, 168, 195))
         # Falling drops
-        for i, (dx, dy) in enumerate(drops):
+        for _i, (dx, dy) in enumerate(drops):
             y = (dy + f * 2) % 10 + 5
             cv.set(dx, y, (110, 200, 255))
             if y - 1 >= 5:

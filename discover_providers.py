@@ -635,10 +635,61 @@ def load_pixel_frames(data_dir: Path, refresh: bool = False) -> tuple[list[dict]
 # ---------------------------------------------------------------------------
 # LaMetric live provider (developer.lametric.com)
 # ---------------------------------------------------------------------------
+LAMETRIC_MAX_STREAM_ITEMS = 400
+LAMETRIC_MAX_FETCHES_PER_CALL = 3
 _LAMETRIC_HOSTS = frozenset({"developer.lametric.com"})
 _LAMETRIC_VALID_CATS = frozenset(c["id"] for c in LAMETRIC_CATEGORIES)
 _lametric_cache_lock = threading.Lock()
-_lametric_cache: dict[tuple[str, str, int, int, bool], tuple[float, dict]] = {}
+_lametric_cache: dict[tuple[str, str, bool], dict] = {}
+_lametric_stream_locks: dict[tuple[str, str, bool], threading.Lock] = {}
+
+
+def _parse_lametric_page(raw_icons: list, eff_cat: str, eff_anim: bool) -> list[dict]:
+    out: list[dict] = []
+    for entry in raw_icons:
+        if not isinstance(entry, dict):
+            continue
+        iid = str(entry.get("id", "")).strip()
+        if not LAMETRIC_ID_RE.match(iid):
+            continue
+        animated = entry.get("type") == 1
+        if eff_anim and not animated:
+            continue
+        clean_url = f"{LAMETRIC_THUMB_BASE}/{iid}.gif" if animated else f"{LAMETRIC_THUMB_BASE}/{iid}_icon_thumb.png"
+        thumb_url = f"{LAMETRIC_THUMB_BASE}/{iid}_icon_thumb.gif" if animated else clean_url
+        cat_str = str(entry.get("category") or eff_cat).strip()
+        out.append({
+            "id": f"lametric:{iid}",
+            "title": str(entry.get("name") or f"LaMetric #{iid}").strip()[:80],
+            "url": clean_url,
+            "thumb_url": thumb_url,
+            "category": cat_str,
+            "source": "lametric",
+            "tags": [cat_str.lower()] if cat_str else [],
+            "animated": animated,
+        })
+    return out
+
+
+def _prune_lametric_streams(now: float) -> None:
+    if len(_lametric_cache) <= 128:
+        return
+    for key in list(_lametric_cache.keys()):
+        st = _lametric_cache.get(key)
+        if st is None or st.get("inflight", 0) > 0:
+            continue
+        if st.get("exp", 0.0) <= now:
+            _lametric_cache.pop(key, None)
+            _lametric_stream_locks.pop(key, None)
+    if len(_lametric_cache) > 128:
+        for key in list(_lametric_cache.keys()):
+            if len(_lametric_cache) <= 128:
+                break
+            st = _lametric_cache.get(key)
+            if st is None or st.get("inflight", 0) > 0:
+                continue
+            _lametric_cache.pop(key, None)
+            _lametric_stream_locks.pop(key, None)
 
 
 def search_lametric(
@@ -654,86 +705,70 @@ def search_lametric(
     eff_offset = max(0, int(offset))
     eff_limit = max(1, min(60, int(limit)))
     eff_anim = bool(animated_only)
-    cache_key = (eff_q.lower(), eff_cat, eff_offset, eff_limit, eff_anim)
+    stream_key = (eff_q.lower(), eff_cat, eff_anim)
+    fetch_count = 48
 
-    now = time.monotonic()
     with _lametric_cache_lock:
-        hit = _lametric_cache.get(cache_key)
-        if hit and hit[0] > now:
-            return dict(hit[1])
-
-    fetch_count = min(80, max(eff_limit * 2, 48)) if eff_anim else min(80, max(eff_limit, 24))
-    page = eff_offset // fetch_count
-    slice_start = eff_offset % fetch_count
-    query = urllib.parse.urlencode({
-        "page": page,
-        "category": api_cat,
-        "search": eff_q,
-        "count": fetch_count,
-        "guest_icons": "",
-    })
-    url = f"https://developer.lametric.com/api/v1/dev/preloadicons?{query}"
+        now = time.monotonic()
+        _prune_lametric_streams(now)
+        stream = _lametric_cache.get(stream_key)
+        stream_lock = _lametric_stream_locks.get(stream_key)
+        if stream is None or stream_lock is None:
+            stream = {"exp": 0.0, "items": [], "seen": set(), "next_page": 0, "exhausted": False, "count_all": 0, "inflight": 0}
+            stream_lock = threading.Lock()
+            _lametric_cache[stream_key] = stream
+            _lametric_stream_locks[stream_key] = stream_lock
+        stream["inflight"] = int(stream.get("inflight", 0)) + 1
 
     try:
-        resp = _http_request_json(url, method="GET", allowed_hosts=_LAMETRIC_HOSTS)
-        if not isinstance(resp, dict):
-            raise RuntimeError("Unexpected LaMetric payload")
-        raw_icons = resp.get("icons")
-        if not isinstance(raw_icons, list):
-            raw_icons = []
-        items: list[dict] = []
-        for entry in raw_icons:
-            if not isinstance(entry, dict):
-                continue
-            iid = str(entry.get("id", "")).strip()
-            if not LAMETRIC_ID_RE.match(iid):
-                continue
-            animated = entry.get("type") == 1
-            if eff_anim and not animated:
-                continue
-            if animated:
-                clean_url = f"{LAMETRIC_THUMB_BASE}/{iid}.gif"
-                thumb_url = f"{LAMETRIC_THUMB_BASE}/{iid}_icon_thumb.gif"
+        with stream_lock:
+            now = time.monotonic()
+            if stream["exp"] <= now:
+                stream.update({"exp": now + LAMETRIC_TTL_SEC, "items": [], "seen": set(), "next_page": 0, "exhausted": False, "count_all": 0})
+            items: list[dict] = stream["items"]
+            seen: set[str] = stream["seen"]
+            fetches = 0
+            offline = False
+            while len(items) < eff_offset + eff_limit and not stream["exhausted"] and fetches < LAMETRIC_MAX_FETCHES_PER_CALL:
+                query = urllib.parse.urlencode({"page": stream["next_page"], "category": api_cat, "search": eff_q, "count": fetch_count, "guest_icons": ""})
+                url = f"https://developer.lametric.com/api/v1/dev/preloadicons?{query}"
+                try:
+                    resp = _http_request_json(url, method="GET", allowed_hosts=_LAMETRIC_HOSTS)
+                    if not isinstance(resp, dict):
+                        raise RuntimeError("Unexpected LaMetric payload")
+                except Exception:
+                    if not items:
+                        stream["exp"] = 0.0
+                        offline = True
+                    break
+                fetches += 1
+                raw_icons = resp.get("icons") if isinstance(resp.get("icons"), list) else []
+                for parsed in _parse_lametric_page(raw_icons, eff_cat, eff_anim):
+                    if parsed["id"] not in seen:
+                        seen.add(parsed["id"])
+                        items.append(parsed)
+                stream["next_page"] += 1
+                try:
+                    ca = int(resp.get("count_all") or 0)
+                    if ca > stream["count_all"]:
+                        stream["count_all"] = ca
+                except (TypeError, ValueError):
+                    pass
+                if len(items) >= LAMETRIC_MAX_STREAM_ITEMS:
+                    del items[LAMETRIC_MAX_STREAM_ITEMS:]
+                    stream["exhausted"] = True
+                elif len(raw_icons) < fetch_count:
+                    stream["exhausted"] = True
+            if offline:
+                return {"items": [], "total": 0, "offset": eff_offset, "limit": eff_limit, "offline": True}
+            page_items = [dict(it) for it in items[eff_offset : eff_offset + eff_limit]]
+            if stream["exhausted"]:
+                total = len(items)
+            elif not page_items and fetches >= LAMETRIC_MAX_FETCHES_PER_CALL:
+                total = len(items)
             else:
-                clean_url = f"{LAMETRIC_THUMB_BASE}/{iid}_icon_thumb.png"
-                thumb_url = clean_url
-            cat_str = str(entry.get("category") or eff_cat).strip()
-            items.append({
-                "id": f"lametric:{iid}",
-                "title": str(entry.get("name") or f"LaMetric #{iid}").strip()[:80],
-                "url": clean_url,
-                "thumb_url": thumb_url,
-                "category": cat_str,
-                "source": "lametric",
-                "tags": [cat_str.lower()] if cat_str else [],
-                "animated": animated,
-            })
-        page_items = items[:eff_limit] if eff_anim else items[slice_start : slice_start + eff_limit]
-        try:
-            count_all = int(resp.get("count_all") or 0)
-        except (TypeError, ValueError):
-            count_all = 0
-        if len(raw_icons) < fetch_count:
-            total = eff_offset + len(items)
-        else:
-            total = max(count_all, eff_offset + len(items))
-        result = {
-            "items": page_items,
-            "total": total,
-            "offset": eff_offset,
-            "limit": eff_limit,
-            "offline": False,
-        }
-    except Exception:
-        return {
-            "items": [],
-            "total": 0,
-            "offset": eff_offset,
-            "limit": eff_limit,
-            "offline": True,
-        }
-
-    with _lametric_cache_lock:
-        _prune_mem_cache(_lametric_cache, 256)
-        _lametric_cache[cache_key] = (time.monotonic() + LAMETRIC_TTL_SEC, result)
-    return dict(result)
+                total = max(len(items) + 1, stream["count_all"]) if page_items else len(items)
+            return {"items": page_items, "total": total, "offset": eff_offset, "limit": eff_limit, "offline": False}
+    finally:
+        with _lametric_cache_lock:
+            stream["inflight"] = max(0, int(stream.get("inflight", 1)) - 1)

@@ -207,7 +207,7 @@ def render_candle() -> list[tuple[bytes, int]]:
         cv.set(7, 7, (68, 42, 28))
         sway = int(round(math.sin(f / 10 * math.tau * 2)))
         tall = 1 if f % 2 == 0 else 0
-        cv.set(7 + sway, 2 - (0 if tall else 0), (255, 245, 145))
+        cv.set(7 + sway, 2 - tall, (255, 245, 145))
         cv.rect(6 + max(0, sway), 3, 2, 2, (255, 185, 52))
         cv.rect(6, 5, 4, 2, (255, 128, 28))
         cv.rect(7, 5, 2, 2, (255, 250, 195))

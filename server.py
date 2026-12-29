@@ -6,10 +6,10 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 import ipaddress
 import logging
+import math
 import os
 import re
 import secrets
-import signal
 import socket
 import subprocess
 import sys
@@ -27,7 +27,7 @@ import uvicorn
 from bleak.exc import BleakError
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -125,6 +125,9 @@ class StudioController:
         self._np_saved_id: str = ""
         self._np_saved_clock_style: str = ""
         self._bg_task: asyncio.Task | None = None
+        self._restore_task: asyncio.Task | None = None
+        self._restore_gen: int = 0
+        self._stopping: bool = False
         self._media_lock = asyncio.Lock()
         self._themes_meta: list[dict] = themes.list_themes_meta()
 
@@ -139,18 +142,47 @@ class StudioController:
             self._np_paused_at = 0.0
 
     def _schedule_restore(self) -> None:
+        if self._stopping:
+            return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self.restore_state())
         except RuntimeError:
-            pass
+            return
+        self._restore_gen += 1
+        my_gen = self._restore_gen
+        prev = self._restore_task
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+        async def _run_restore() -> None:
+            if prev is not None and not prev.done():
+                try:
+                    await prev
+                except asyncio.CancelledError:
+                    if self._stopping or my_gen != self._restore_gen:
+                        raise
+                except Exception:
+                    pass
+            if not self._stopping and my_gen == self._restore_gen:
+                await self.restore_state()
+
+        self._restore_task = loop.create_task(_run_restore())
 
     async def start(self) -> None:
+        self._stopping = False
         if self.enable_ble:
             self.ble.start()
         self._bg_task = asyncio.create_task(self._scheduler_loop())
 
     async def stop(self) -> None:
+        self._stopping = True
+        if self._restore_task:
+            self._restore_task.cancel()
+            try:
+                await self._restore_task
+            except asyncio.CancelledError:
+                pass
+            self._restore_task = None
         if self._bg_task:
             self._bg_task.cancel()
             try:
@@ -249,6 +281,11 @@ class StudioController:
             br = scheduled_brightness(self.settings)
             if await self.ble.send_command(*protocol.build_brightness(br)):
                 self._last_brightness = br
+
+    def _exit_screen_off_if_needed(self) -> None:
+        if self.settings.active_mode == "off":
+            self.settings.active_mode = "keep"
+            save_settings(self.settings_path, self.settings)
 
     async def apply_screen_off(self) -> bool:
         """Blank the Ditoo Pro matrix with an all-black frame + hardware brightness 0."""
@@ -383,7 +420,7 @@ class StudioController:
         self.settings.active_id = item_id
         save_settings(self.settings_path, self.settings)
         prev = self.library.get_preview(item_id)
-        item_meta = self.library._items.get(item_id) or {}
+        item_meta = self.library.get_item_meta(item_id) or {}
         self.current_preview = prev[:24] if prev else []
         self.current_delay_ms = max(40, int(item_meta.get("avg_ms") or 140))
         if not self.ble.connected:
@@ -418,9 +455,12 @@ class StudioController:
         if anim is None:
             return False
         prev = self.library.get_preview(item_id)
+        item_meta = self.library.get_item_meta(item_id) or {}
         self.current_preview = prev[:24] if prev else []
+        self.current_delay_ms = max(40, int(item_meta.get("avg_ms") or 140))
         if not self.ble.connected:
             return False
+        await self._ensure_screen_awake()
         return await self.ble.send_animation(anim)
 
     async def _advance_theme_mix(self, force: bool = False) -> bool:
@@ -493,6 +533,9 @@ class StudioController:
             if sent:
                 self._reset_restore_breaker()
         elif mode == "off":
+            if self.settings.active_mode != "off":
+                self.settings.pre_off_mode = self.settings.active_mode
+                self.settings.pre_off_id = self.settings.active_id
             self.settings.active_mode = "off"
             save_settings(self.settings_path, self.settings)
             await self.apply_screen_off()
@@ -851,7 +894,7 @@ def _parse_media_opts(getter) -> dict:
             val = float(raw_speed)
         except (TypeError, ValueError) as exc:
             raise ValueError("Некорректная скорость (ожидается 0.5..2.0)") from exc
-        if val != val or abs(val) == float("inf"):
+        if not math.isfinite(val):
             raise ValueError("Некорректная скорость (ожидается 0.5..2.0)")
         opts["speed"] = max(0.5, min(2.0, val))
     raw_bg = getter("bg")
@@ -1294,15 +1337,19 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 col = hex_to_rgb(str(body.get("color", "#ff9b54")))
                 br = max(5, min(100, int(body.get("brightness", 35))))
                 await ctrl._ensure_screen_awake()
+                ctrl._exit_screen_off_if_needed()
                 sent = await ctrl.ble.send_command(*protocol.build_light(col, br, 0))
             elif action == "visualizer":
                 idx = max(0, min(11, int(body.get("index", 0))))
                 await ctrl._ensure_screen_awake()
+                ctrl._exit_screen_off_if_needed()
                 sent = await ctrl.ble.send_command(*protocol.build_visualizer(idx))
             elif action == "countdown":
                 mins = max(0, min(59, int(body.get("minutes", 25))))
                 on = bool(body.get("on", True))
-                await ctrl._ensure_screen_awake()
+                if on:
+                    await ctrl._ensure_screen_awake()
+                    ctrl._exit_screen_off_if_needed()
                 sent = await ctrl.ble.send_command(*protocol.build_countdown(mins, 0, on))
             elif action == "screen_on" or (action == "screen_off" and ctrl.settings.active_mode == "off"):
                 sent = await ctrl.restore_after_screen_off()
@@ -1360,11 +1407,21 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                     return JSONResponse({"error": f"Unknown theme: {tval}"}, status_code=400)
                 if tval:
                     slot_themes[tkey] = tval
-        old_city = ctrl.settings.city
+        new_city: str | None = None
         if "city" in body:
-            ctrl.settings.city = body["city"]
+            if not isinstance(body["city"], str):
+                return JSONResponse({"error": "Некорректный город"}, status_code=400)
+            new_city = body["city"].strip()[:80] or "Петрозаводск"
+        new_auto_bright: bool | None = None
         if "auto_brightness" in body:
-            ctrl.settings.auto_brightness = body["auto_brightness"]
+            if not isinstance(body["auto_brightness"], bool):
+                return JSONResponse({"error": "Некорректное значение auto_brightness"}, status_code=400)
+            new_auto_bright = body["auto_brightness"]
+        old_city = ctrl.settings.city
+        if new_city is not None:
+            ctrl.settings.city = new_city
+        if new_auto_bright is not None:
+            ctrl.settings.auto_brightness = new_auto_bright
         for bkey in (
             "onboarding_done",
             "auto_scenes",
@@ -1586,23 +1643,34 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "native_clock"
                 save_settings(ctrl.settings_path, ctrl.settings)
+                await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_clock(idx, col, True, True, True, True))
             elif kind == "visualizer":
                 idx = max(0, min(11, int(body.get("index", 0))))
+                await ctrl._ensure_screen_awake()
+                ctrl._exit_screen_off_if_needed()
                 sent = await ctrl.ble.send_command(*protocol.build_visualizer(idx))
             elif kind == "light_effect":
                 eff = max(0, min(5, int(body.get("effect", 0))))
                 col = hex_to_rgb(str(body.get("color", "#ff9b54")))
                 br = max(5, min(100, int(body.get("brightness", ctrl.settings.brightness))))
+                await ctrl._ensure_screen_awake()
+                ctrl._exit_screen_off_if_needed()
                 sent = await ctrl.ble.send_command(*protocol.build_light(col, br, eff))
             elif kind == "sleep_aid":
                 mode = max(0, min(24, int(body.get("sound_mode", 0))))
                 mins = max(1, min(255, int(body.get("minutes", 30))))
                 on = bool(body.get("on", True))
                 col = hex_to_rgb(str(body.get("color", "#ff8c42")))
+                if on:
+                    await ctrl._ensure_screen_awake()
+                    ctrl._exit_screen_off_if_needed()
                 sent = await ctrl.ble.send_command(*protocol.build_sleep(mins, mode, 45, col, 30, on))
             elif kind == "game":
                 gid = max(0, min(len(protocol.DITOO_GAMES), int(body.get("id", 0))))
+                if gid > 0:
+                    await ctrl._ensure_screen_awake()
+                    ctrl._exit_screen_off_if_needed()
                 sent = await ctrl.ble.send_command(*protocol.build_game(gid))
             elif kind == "cloud_channel":
                 ctrl._suppress_now_playing_on_manual()

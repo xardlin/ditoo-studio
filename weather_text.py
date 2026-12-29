@@ -11,8 +11,6 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-import protocol
-
 WEATHER_CACHE_SEC = 900  # 15 min
 
 

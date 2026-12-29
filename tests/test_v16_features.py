@@ -233,7 +233,7 @@ def test_convert_upload_speed_bg_fit_and_dither():
     # Make a wide transparent-padded image so contain shows bg bars
     wide = Image.new("RGBA", (32, 16), (0, 0, 0, 0))
     wide.paste(Image.new("RGBA", (8, 16), (255, 0, 0, 255)), (12, 0))
-    wide_bytes = _make_png_bytes(wide)
+    _make_png_bytes(wide)
     # Put opaque corners so union bbox spans full 32x16
     wide2 = Image.new("RGBA", (32, 16), (0, 0, 0, 0))
     wide2.putpixel((0, 0), (0, 0, 255, 255))
@@ -1077,4 +1077,160 @@ def test_screen_off_toggle_saves_and_restores_previous_mode(tmp_path: Path):
         assert r3.json() == {"ok": True, "sent": True, "screen_off": False}
         assert ctrl.settings.active_mode == "clock"
         assert sent_frames, "Expected clock frame fallback on screen_on"
+
+
+def test_app_js_default_scene_themes_exist_in_registry():
+    import re
+    import themes
+
+    js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+    assert "moon_stars" not in js
+    m = re.search(r"const defaults = \{[^}]+\};", js)
+    assert m is not None
+    for tid in re.findall(r'"([a-z0-9_]+)"', m.group(0)):
+        if tid in ("clock", "favorites_mix", "theme", "off"):
+            continue
+        assert tid in themes.THEMES, f"Unknown default theme in app.js: {tid}"
+
+
+def test_wave1_wake_gaps_playlist_delay_and_settings_validation(tmp_path: Path):
+    ctrl = server.StudioController(data_dir=tmp_path, enable_ble=False)
+    sent_cmds: list[tuple[int, bytes]] = []
+    sent_anims: list[bytes] = []
+
+    class _FakeBle:
+        connected = True
+        status = server.DitooBleManager().status
+        _last_anim_superseded = False
+
+        async def send_command(self, op: int, payload: bytes) -> bool:
+            sent_cmds.append((op, payload))
+            return True
+
+        async def send_still(self, _rgb: bytes) -> bool:
+            return True
+
+        async def send_animation(self, anim: bytes) -> bool:
+            sent_anims.append(anim)
+            return True
+
+    ctrl.ble = _FakeBle()  # type: ignore[assignment]
+    ctrl.settings.auto_brightness = False
+    ctrl.settings.brightness = 70
+    ctrl.settings.active_mode = "off"
+    ctrl._last_brightness = 0
+    import io
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (255, 0, 128)).save(buf, format="PNG")
+    entry = ctrl.library.add(buf.getvalue(), "wake.png")
+    app = server.create_app(ctrl)
+    with TestClient(app) as client:
+        hdr = _csrf_headers(client)
+        # F4: reject non-str city and non-bool auto_brightness without mutating
+        orig_city = ctrl.settings.city
+        assert client.post("/api/settings", json={"city": 123}, headers=hdr).status_code == 400
+        assert client.post("/api/settings", json={"auto_brightness": "false"}, headers=hdr).status_code == 400
+        assert ctrl.settings.city == orig_city
+        assert ctrl.settings.auto_brightness is False
+
+        # F3: countdown off does NOT wake screen
+        sent_cmds.clear()
+        assert client.post("/api/controls", json={"action": "countdown", "minutes": 0, "on": False}, headers=hdr).status_code == 200
+        assert not any(op == protocol.OP_SET_BRIGHTNESS for op, _ in sent_cmds)
+        assert ctrl.settings.active_mode == "off"
+
+        # F3: hardware visualizer wakes screen and clears off mode
+        sent_cmds.clear()
+        assert client.post("/api/hardware", json={"kind": "visualizer", "index": 1}, headers=hdr).status_code == 200
+        assert any(op == protocol.OP_SET_BRIGHTNESS and p != b"\x00" for op, p in sent_cmds)
+        assert ctrl.settings.active_mode == "keep"
+
+        # F3: game exit (id=0) does NOT wake screen
+        ctrl.settings.active_mode = "off"
+        ctrl._last_brightness = 0
+        sent_cmds.clear()
+        assert client.post("/api/hardware", json={"kind": "game", "id": 0}, headers=hdr).status_code == 200
+        assert not any(op == protocol.OP_SET_BRIGHTNESS for op, _ in sent_cmds)
+        assert ctrl.settings.active_mode == "off"
+
+        # F3: _apply_scene_slot off saves pre_off_mode/pre_off_id
+        ctrl.settings.active_mode = "theme"
+        ctrl.settings.active_id = "sakura"
+        ctrl.settings.night_mode = "off"
+        asyncio.run(ctrl._apply_scene_slot("night"))
+        assert ctrl.settings.active_mode == "off"
+        assert ctrl.settings.pre_off_mode == "theme"
+        assert ctrl.settings.pre_off_id == "sakura"
+
+        # F3: playlist wakes screen and updates current_delay_ms
+        ctrl._last_brightness = 0
+        ctrl.current_delay_ms = 999
+        sent_cmds.clear()
+        assert asyncio.run(ctrl._advance_playlist(force=True)) is True
+        assert any(op == protocol.OP_SET_BRIGHTNESS and p != b"\x00" for op, p in sent_cmds)
+        assert sent_anims
+        assert ctrl.current_delay_ms == max(40, int(entry["avg_ms"]))
+
+
+def test_schedule_restore_cancels_prior_and_media_library_copies(tmp_path: Path):
+    import threading
+    from media_import import MediaLibrary
+
+    ctrl = server.StudioController(data_dir=tmp_path, enable_ble=False)
+    started = 0
+    cancelled = 0
+
+    async def _slow_restore() -> None:
+        nonlocal started, cancelled
+        started += 1
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
+
+    ctrl.restore_state = _slow_restore  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        await ctrl.start()
+        ctrl._schedule_restore()
+        await asyncio.sleep(0.05)
+        ctrl._schedule_restore()
+        ctrl._schedule_restore()  # rapid 3rd restore must supersede 2nd
+        await asyncio.sleep(0.05)
+        await ctrl.stop()
+        ctrl._schedule_restore()  # ignored after stop
+
+    asyncio.run(_run())
+    assert started == 2
+    assert cancelled >= 1
+
+    # F18: MediaLibrary concurrent adds + returned snapshot isolation
+    lib = MediaLibrary(tmp_path / "lib")
+    import io
+
+    png_buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (10, 200, 120)).save(png_buf, format="PNG")
+    raw = png_buf.getvalue()
+    errors: list[Exception] = []
+
+    def _worker(i: int) -> None:
+        try:
+            item = lib.add(raw, f"w{i}.png")
+            item["name"] = "MUTATED"
+            _ = lib.list()
+            _ = lib.playlist_ids()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errors
+    listed = lib.list()
+    assert len(listed) == 6
+    assert all(it["name"] != "MUTATED" for it in listed)
 

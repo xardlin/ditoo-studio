@@ -16,7 +16,7 @@ async def main() -> None:
     ctrl = StudioController(enable_ble=True)
     await ctrl.start()
     try:
-        for i in range(40):
+        for _i in range(40):
             if ctrl.ble.connected:
                 break
             await asyncio.sleep(0.5)

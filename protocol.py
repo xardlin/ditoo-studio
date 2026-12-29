@@ -8,7 +8,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterable, Sequence
+from typing import Sequence
 
 SVC_UUID = "49535343-fe7d-4ae5-8fa9-9fafd205e455"
 WRITE_UUID = "49535343-8841-43f4-a8d4-ecbe34729bb3"

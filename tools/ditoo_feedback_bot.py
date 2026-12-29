@@ -487,8 +487,8 @@ def main() -> None:
                     _handle_callback(upd["callback_query"])
                 elif "message" in upd:
                     _handle_message(upd["message"])
-            except Exception as exc:
-                log.exception("Update handling error: %s", exc)
+            except Exception:
+                log.exception("Update handling error")
             _write_atomic(OFFSET_FILE, str(offset))
 
 

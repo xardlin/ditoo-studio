@@ -632,3 +632,75 @@ def test_server_discover_surprise_and_exclude_cap(tmp_path: Path, monkeypatch: p
         r_exc = client.get("/api/discover/surprise", params={"exclude": " , ".join(ids_25)})
         assert r_exc.status_code == 200
         assert seen[-1] == ids_25[:20]
+
+
+def test_lametric_animated_pagination_sparse_and_snapshot(monkeypatch: pytest.MonkeyPatch):
+    calls: list[int] = []
+
+    def _make_page(page: int) -> dict:
+        calls.append(page)
+        icons = []
+        base = page * 48
+        # Mix animated (even) and static (odd) icons across 2 full pages + 1 short final page
+        count = 48 if page < 2 else 10
+        for i in range(count):
+            idx = base + i
+            icons.append({"id": 1000 + idx, "name": f"Icon {idx}", "type": 1 if i % 2 == 0 else 0, "category": "games"})
+        return {"count_all": 500, "icons": icons}
+
+    def _fake_http(url: str, **_kw):
+        from urllib.parse import parse_qs, urlparse
+        page = int(parse_qs(urlparse(url).query)["page"][0])
+        return _make_page(page)
+
+    monkeypatch.setattr(dp, "_http_request_json", _fake_http)
+
+    p1 = dp.search_lametric(cat="games", offset=0, limit=18, animated_only=True)
+    p2 = dp.search_lametric(cat="games", offset=18, limit=18, animated_only=True)
+    p3 = dp.search_lametric(cat="games", offset=36, limit=18, animated_only=True)
+    ids1 = [it["id"] for it in p1["items"]]
+    ids2 = [it["id"] for it in p2["items"]]
+    ids3 = [it["id"] for it in p3["items"]]
+    assert len(ids1) == 18 and len(ids2) == 18
+    assert not (set(ids1) & set(ids2))
+    assert not (set(ids2) & set(ids3))
+    assert calls == [0, 1, 2]
+    assert p3["total"] == len(ids1) + len(ids2) + len(ids3)
+
+    # Snapshot isolation: mutating returned dict must not mutate cached entry
+    p1["items"][0]["title"] = "MUTATED"
+    p1_again = dp.search_lametric(cat="games", offset=0, limit=18, animated_only=True)
+    assert p1_again["items"][0]["title"] != "MUTATED"
+
+
+    # Changing limit on the same cached stream must keep constant upstream page size (48)
+    dp._lametric_cache.clear()
+    seen_counts: list[int] = []
+
+    def _spy_count(url: str, **_kw):
+        from urllib.parse import parse_qs, urlparse
+        qs = parse_qs(urlparse(url).query)
+        seen_counts.append(int(qs["count"][0]))
+        page = int(qs["page"][0])
+        return _make_page(page)
+
+    monkeypatch.setattr(dp, "_http_request_json", _spy_count)
+    dp.search_lametric(cat="games", offset=0, limit=18, animated_only=True)
+    dp.search_lametric(cat="games", offset=18, limit=60, animated_only=True)
+    assert seen_counts and all(c == 48 for c in seen_counts)
+
+
+def test_lametric_sparse_all_static_terminates_without_infinite_loop(monkeypatch: pytest.MonkeyPatch):
+    calls: list[int] = []
+
+    def _fake_http(url: str, **_kw):
+        from urllib.parse import parse_qs, urlparse
+        calls.append(int(parse_qs(urlparse(url).query)["page"][0]))
+        return {"count_all": 999, "icons": [{"id": 5000 + i, "name": f"Static {i}", "type": 0} for i in range(48)]}
+
+    monkeypatch.setattr(dp, "_http_request_json", _fake_http)
+    res = dp.search_lametric(cat="Popular", offset=0, limit=18, animated_only=True)
+    assert res["offline"] is False
+    assert res["items"] == []
+    assert res["total"] == 0
+    assert len(calls) == dp.LAMETRIC_MAX_FETCHES_PER_CALL

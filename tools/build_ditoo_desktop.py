@@ -1,4 +1,4 @@
-"""Build Ditoo Studio desktop artifacts: signed OTA zip, self-contained Portable zip, and Inno Setup .exe."""
+"""Build Ditoo Studio desktop artifacts: signed OTA zip, self-contained Portable zip, and Setup.exe."""
 from __future__ import annotations
 
 import argparse
@@ -19,11 +19,6 @@ SHELL_DIR = DESK_WORK / "shell"
 WV2_DIR = ROOT / "build_deps" / "webview2_pkg" / "extracted"
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 UV_PY312 = Path(os.environ.get("APPDATA", "")) / "uv" / "python" / "cpython-3.12-windows-x86_64-none"
-INNO_CANDS = [
-    ROOT / "build_deps" / "inno6" / "app" / "ISCC.exe",
-    Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
-    Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
-]
 
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
@@ -181,7 +176,7 @@ def _compile_shell(version: str) -> None:
     loader = WV2_DIR / "runtimes" / "win-x64" / "native" / "WebView2Loader.dll"
     missing_sdk = [str(p) for p in (core_dll, wf_dll, loader) if not p.exists()]
     if missing_sdk:
-        raise SystemExit(f"Missing WebView2 SDK files:\n  " + "\n  ".join(missing_sdk))
+        raise SystemExit("Missing WebView2 SDK files:\n  " + "\n  ".join(missing_sdk))
     SHELL_DIR.mkdir(parents=True, exist_ok=True)
     asm_info = DESK_WORK / "ShellAsmInfo.cs"
     asm_ver = _numeric_asm_version(version)

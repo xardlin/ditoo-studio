@@ -5,7 +5,6 @@ import collections
 import importlib.metadata
 import json
 import logging
-import os
 import platform
 import re
 import time
