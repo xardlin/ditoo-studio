@@ -25,7 +25,7 @@ namespace DitooSetup
             get
             {
                 var v = Assembly.GetExecutingAssembly().GetName().Version;
-                return v != null ? (v.Major + "." + v.Minor + "." + v.Build) : "1.4.0";
+                return v != null ? (v.Major + "." + v.Minor + "." + v.Build) : "1.9.0";
             }
         }
 
@@ -221,8 +221,12 @@ namespace DitooSetup
             if (Directory.Exists(installDir))
             {
                 bool hasAny = Directory.EnumerateFileSystemEntries(installDir).Any();
-                bool owned = File.Exists(Path.Combine(installDir, ".ditoo_install_marker")) || File.Exists(Path.Combine(installDir, "DitooStudio.exe"));
-                if (hasAny && !owned)
+                bool hasMarker = File.Exists(Path.Combine(installDir, ".ditoo_install_marker"));
+                bool hasPortable = File.Exists(Path.Combine(installDir, "portable.marker"));
+                bool hasUserDirs = Directory.Exists(Path.Combine(installDir, "data")) || Directory.Exists(Path.Combine(installDir, "state"));
+                if (hasPortable || (hasUserDirs && !hasMarker))
+                    throw new InvalidOperationException("В папке найдена переносимая (Portable) копия или пользовательские данные Ditoo Studio. Выберите другую папку, чтобы не потерять GIF и настройки: " + installDir);
+                if (hasAny && !hasMarker)
                     throw new InvalidOperationException("Папка установки не пуста и не принадлежит Ditoo Studio: " + installDir);
             }
 
@@ -282,8 +286,10 @@ namespace DitooSetup
                 {
                     try
                     {
-                        var p = Process.Start(new ProcessStartInfo(exe, "--exit") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = installDir });
-                        if (p != null) p.WaitForExit(10000);
+                        using (var p = Process.Start(new ProcessStartInfo(exe, "--exit") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = installDir }))
+                        {
+                            if (p != null) p.WaitForExit(10000);
+                        }
                     }
                     catch { }
                     bool anySame = false;
@@ -554,7 +560,10 @@ namespace DitooSetup
                     try
                     {
                         string exe = Path.Combine(_installDir, "DitooStudio.exe");
-                        if (File.Exists(exe)) Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = _installDir });
+                        if (File.Exists(exe))
+                        {
+                            using (var lp = Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = _installDir })) { }
+                        }
                     }
                     catch (Exception lex)
                     {
@@ -625,7 +634,10 @@ namespace DitooSetup
                     if (!noLaunch)
                     {
                         string exe = Path.Combine(customDir, "DitooStudio.exe");
-                        if (File.Exists(exe)) Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = customDir });
+                        if (File.Exists(exe))
+                        {
+                            using (var lp = Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = customDir })) { }
+                        }
                     }
                     return 0;
                 }

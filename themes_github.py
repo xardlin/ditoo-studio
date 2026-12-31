@@ -282,30 +282,6 @@ def render_ai_pong() -> list[tuple[bytes, int]]:
     return frames
 
 
-def render_ghostface() -> list[tuple[bytes, int]]:
-    mask = ["....######....", "..##########..", ".############."] + ["##############"] * 10
-    frames = []
-    for f in range(12):
-        g = _blank((6, 6, 18))
-        for y, row in enumerate(mask):
-            for x, ch in enumerate(row):
-                if ch == "#":
-                    _dot(g, 1 + x, 1 + y, (255, 110, 195))
-        for x in range(1, 15):
-            if (x + f) % 5 < 3:
-                _dot(g, x, 14, (255, 110, 195))
-        dx = 0 if f in (0, 1, 2) else (2 if f in (6, 7, 8) else 1)
-        blink = f == 5
-        for ex in (3, 9):
-            if blink:
-                _rect(g, ex, 7, 4, 1, (24, 16, 36))
-            else:
-                _rect(g, ex, 5, 4, 4, (255, 255, 255))
-                _rect(g, ex + dx, 6, 2, 2, (20, 20, 40))
-        frames.append((_pack(g), 220))
-    return frames
-
-
 def render_shades_girl() -> list[tuple[bytes, int]]:
     base = [
         "....HHHHHHHH....",
@@ -340,35 +316,6 @@ def render_shades_girl() -> list[tuple[bytes, int]]:
         _dot(g, gx, 6, (255, 255, 255))
         _dot(g, 9 + (f % 4), 6, (255, 255, 255))
         frames.append((_pack(g), 240))
-    return frames
-
-
-def _render_pet(mood: str) -> list[tuple[bytes, int]]:
-    coral = (255, 115, 78) if mood == "happy" else (180, 72, 48)
-    frames = []
-    for f in range(8):
-        g = _blank((14, 10, 24))
-        dy = (-1 if f % 4 in (1, 2) else 0) if mood == "happy" else 1
-        _rect(g, 2, 2 + dy, 12, 9, coral)
-        _rect(g, 1, 3 + dy, 14, 7, coral)
-        for lx in (2, 5, 9, 12):
-            _rect(g, lx, 11 + dy, 2, 2, coral)
-        if mood == "happy":
-            _rect(g, 4, 5 + dy, 2, 2, (16, 10, 20))
-            _rect(g, 10, 5 + dy, 2, 2, (16, 10, 20))
-            _rect(g, 6, 8 + dy, 4, 1, (255, 230, 175))
-            if f % 2 == 0:
-                _dot(g, 1, 1, (255, 235, 120))
-                _dot(g, 14, 2, (255, 155, 210))
-        else:
-            _rect(g, 4, 6 + dy, 2, 1, (16, 10, 20))
-            _rect(g, 10, 6 + dy, 2, 1, (16, 10, 20))
-            zx = 12 - (f % 2)
-            zy = max(0, 3 - (f % 4))
-            _dot(g, zx, zy, (175, 225, 255))
-            _dot(g, zx + 1, zy, (175, 225, 255))
-            _dot(g, zx, zy + 1, (175, 225, 255))
-        frames.append((_pack(g), 260))
     return frames
 
 
@@ -466,10 +413,10 @@ GITHUB_THEMES: dict[str, tuple[str, str, str, Callable[[], list[tuple[bytes, int
     "ai_tetris": ("Тетрис AI", "🧱", "arcade", render_ai_tetris),
     "ai_breakout": ("Арканоид AI", "🏓", "arcade", render_ai_breakout),
     "ai_pong": ("Понг AI", "🎮", "arcade", render_ai_pong),
-    "ghostface": ("Пинки", "👻", "arcade", render_ghostface),
+    "ghostface": ("Пинки", "👻", "arcade", lambda: [(bytes(768), 200)]),
     "shades_girl": ("В очках", "😎", "cute", render_shades_girl),
-    "pet_happy": ("Питомец", "🧡", "cute", lambda: _render_pet("happy")),
-    "pet_sleep": ("Спит Zzz", "💤", "cozy", lambda: _render_pet("sleep")),
+    "pet_happy": ("Питомец", "🧡", "cute", lambda: [(bytes(768), 200)]),
+    "pet_sleep": ("Спит Zzz", "💤", "cozy", lambda: [(bytes(768), 200)]),
     "tixy_rings": ("Кольца Tixy", "⭕", "demoscene", lambda: _render_tixy("rings")),
     "tixy_spiral": ("Спираль Tixy", "🍥", "demoscene", lambda: _render_tixy("spiral")),
     "tixy_heart": ("Пульс Tixy", "💓", "demoscene", lambda: _render_tixy("heart")),

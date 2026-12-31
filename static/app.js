@@ -81,6 +81,8 @@ function describeActiveState(s) {
   if (mode === "weather") return "🌤️ Сцена по погоде";
   if (mode === "playlist") return "▶ Плейлист";
   if (mode === "clock") return "🕰️ Часы";
+  if (mode === "native_clock") return "🕰️ Встроенные часы";
+  if (mode === "scoreboard") return id ? `🏆 Табло ${id}` : "🏆 Табло";
   if (mode === "text") return "✍️ Бегущая строка";
   if (mode === "media") return "🖼️ Свой GIF";
   if (mode === "paint") return "🎨 Мой рисунок";
@@ -313,9 +315,13 @@ const pendingSceneThemes = {};
 const SLOT_LABELS = { morning: "Утро", day: "День", evening: "Вечер", night: "Ночь" };
 const SCENE_SLOTS = ["morning", "day", "evening", "night"];
 
+let statusReqSeq = 0;
+
 async function refreshStatus() {
+  const reqId = ++statusReqSeq;
   try {
     const st = await api("/api/status");
+    if (reqId !== statusReqSeq) return;
     const pill = $("connPill");
     const ble = st.ble || {};
     lastBleStatus = ble;
@@ -345,6 +351,10 @@ async function refreshStatus() {
     if (!initializedSettings) {
       $("brightnessRange").value = st.effective_brightness || s.brightness || 70;
       $("brightnessVal").textContent = `${$("brightnessRange").value}%`;
+      if ($("volumeRange")) {
+        $("volumeRange").value = s.volume ?? 8;
+        if ($("volumeVal")) $("volumeVal").textContent = String($("volumeRange").value);
+      }
       $("autoBright").checked = !!s.auto_brightness;
       $("dayBr").value = s.day_brightness ?? 75;
       $("eveBr").value = s.evening_brightness ?? 40;
@@ -357,6 +367,7 @@ async function refreshStatus() {
 
     syncTimeSlotUI(st.time_slot);
     syncNowPlayingUI(st.now_playing);
+    syncNotificationsUI(st.notifications);
     syncSpecialTodayUI(st.special_today);
     if (!onboardingChecked && typeof s.onboarding_done === "boolean") {
       onboardingChecked = true;
@@ -368,11 +379,8 @@ async function refreshStatus() {
     const nextActiveSig = `${s.active_mode || ""}:${s.active_id || ""}`;
     const labelEl = $("activeLabel");
     if (labelEl && (labelEl.textContent === "Подключение…" || nextActiveSig !== lastActiveSig)) {
-      const wasInitial = labelEl.textContent === "Подключение…";
       lastActiveSig = nextActiveSig;
-      if (wasInitial || ["theme", "theme_mix", "favorites_mix", "playlist", "weather", "clock", "media", "off"].includes(s.active_mode)) {
-        labelEl.textContent = describeActiveState(s);
-      }
+      labelEl.textContent = describeActiveState(s);
     }
     if (Array.isArray(s.favorite_themes)) {
       const nextSig = [...new Set(s.favorite_themes)].sort().join(",");
@@ -646,6 +654,8 @@ async function applyUpdate() {
       } catch {}
       if (tries > 40) {
         clearInterval(poll);
+        $("applyUpdateBtn").disabled = false;
+        $("applyUpdateBtn").textContent = "Обновить";
         toast("Не дождался перезапуска — обновите страницу вручную");
       }
     }, 1000);
@@ -654,62 +664,6 @@ async function applyUpdate() {
     $("applyUpdateBtn").disabled = false;
     $("applyUpdateBtn").textContent = "Обновить";
   }
-}
-
-function initPainter() {
-  const cv = $("paintCanvas");
-  if (!cv) return;
-  const ctx = cv.getContext("2d");
-  const px = new Array(256).fill("#000000");
-  let drawing = false;
-  let color = "#ff80bd";
-  const swatches = ["#ff80bd", "#ff4d6d", "#ff9e44", "#ffe066", "#7debd8", "#5cd6ff", "#9b87ff", "#ffffff", "#000000"];
-  const palRow = $("paintPalette");
-  swatches.forEach((c) => {
-    const b = document.createElement("button");
-    b.className = "swatch";
-    b.style.background = c;
-    b.onclick = () => { color = c; $("paintColor").value = c; };
-    palRow.appendChild(b);
-  });
-  const redraw = () => {
-    drawMatrix(cv, px);
-    ctx.strokeStyle = "rgba(255,255,255,0.06)";
-    for (let i = 0; i <= 16; i++) {
-      const p = i * (cv.width / 16);
-      ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, cv.height); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(0, p); ctx.lineTo(cv.width, p); ctx.stroke();
-    }
-  };
-  const paintAt = (e) => {
-    const rect = cv.getBoundingClientRect();
-    const x = Math.floor(((e.clientX - rect.left) / rect.width) * 16);
-    const y = Math.floor(((e.clientY - rect.top) / rect.height) * 16);
-    if (x >= 0 && x < 16 && y >= 0 && y < 16) {
-      px[y * 16 + x] = color;
-      redraw();
-    }
-  };
-  cv.onpointerdown = (e) => { drawing = true; paintAt(e); };
-  cv.onpointermove = (e) => { if (drawing) paintAt(e); };
-  window.addEventListener("pointerup", () => { drawing = false; });
-  $("paintColor").oninput = (e) => { color = e.target.value; };
-  $("paintEraserBtn").onclick = () => { color = "#000000"; $("paintColor").value = "#000000"; };
-  $("paintFillBtn").onclick = () => { px.fill(color); redraw(); };
-  $("paintClearBtn").onclick = () => { px.fill("#000000"); redraw(); };
-  const submitPaint = async (save) => {
-    const sentPx = px.slice();
-    try {
-      const res = await api("/api/paint", { method: "POST", body: JSON.stringify({ pixels: sentPx, save, name: $("paintName").value.trim() || "рисунок" }) });
-      setPreview([sentPx], 500);
-      $("activeLabel").textContent = "🎨 Мой рисунок";
-      toast(save ? "Сохранено и показано на колонке!" : "Рисунок отправлен на колонку!");
-      if (save && res.item) loadMedia();
-    } catch (e) { toast(e.message || "Не удалось отправить рисунок"); }
-  };
-  $("paintSendBtn").onclick = () => submitPaint(false);
-  $("paintSaveBtn").onclick = () => submitPaint(true);
-  redraw();
 }
 
 async function fetchDiagnostics(download = false) {
@@ -1456,6 +1410,7 @@ function initDiscover() {
 let pendingPhotoDither = false;
 let mpCurrentFile = null;
 let mpCurrentDiscover = null;
+let mpSessionId = 0;
 let mpFrames = [];
 let mpDelays = [];
 let mpFrameIdx = 0;
@@ -1528,6 +1483,7 @@ function openMediaPreview(file, opts = {}) {
     uploadFile(file, { play: true, dither: Boolean(opts.dither) }).catch((e) => toast(e.message));
     return;
   }
+  mpSessionId += 1;
   mpCurrentDiscover = null;
   mpCurrentFile = file;
   if ($("mediaPreviewTitle")) $("mediaPreviewTitle").textContent = "Предпросмотр 16×16";
@@ -1546,6 +1502,7 @@ function openDiscoverPreview(item) {
     toast("Браузер не поддерживает диалог настройки");
     return;
   }
+  mpSessionId += 1;
   mpCurrentFile = null;
   mpCurrentDiscover = {
     url: item.url,
@@ -1638,6 +1595,7 @@ function initMediaPreview() {
   ["mpBg", "mpFit", "mpDither"].forEach((id) => { if ($(id)) $(id).onchange = onChange; });
   const doSave = async (play) => {
     if (!mpCurrentFile && !mpCurrentDiscover) return;
+    const mySession = mpSessionId;
     const opts = { ...getMediaPreviewOptions(), play };
     const saveBtn = $("mpSaveBtn");
     const playBtn = $("mpSavePlayBtn");
@@ -1672,7 +1630,7 @@ function initMediaPreview() {
       } else {
         await uploadFile(mpCurrentFile, opts);
       }
-      dlg.close("saved");
+      if (mySession === mpSessionId) dlg.close("saved");
     } catch (e) {
       toast(e.message || "Не удалось сохранить файл");
       if ($("mpError")) { $("mpError").textContent = e.message || "Ошибка сохранения"; $("mpError").hidden = false; }
@@ -1843,6 +1801,7 @@ function applyInitialNewSettings(s, st) {
   }
   syncSceneThemeVisibility();
   if ($("npToggle")) $("npToggle").checked = Boolean(s.now_playing_enabled);
+  if ($("notifToggle")) $("notifToggle").checked = Boolean(s.notifications_enabled);
   if ($("npCover")) $("npCover").checked = s.now_playing_show_cover !== false;
   if ($("npText")) $("npText").checked = s.now_playing_scroll_text !== false;
   if ($("specialDatesToggle")) $("specialDatesToggle").checked = s.special_dates_enabled !== false;
@@ -2056,6 +2015,70 @@ function initDates() {
   }
 }
 
+function syncNotificationsUI(notif) {
+  const badge = $("notifStatus");
+  if (!badge) return;
+  if (!notif) { badge.textContent = "Выкл"; return; }
+  const map = {
+    unavailable: "Недоступно",
+    disabled: "Выкл",
+    permission_needed: "Нужен доступ",
+    active: "Активно",
+    error: "Ошибка",
+    idle: "Ожидание",
+  };
+  badge.textContent = map[notif.status] || "Выкл";
+}
+
+function initV19Extras() {
+  if ($("volumeRange")) {
+    $("volumeRange").oninput = (e) => {
+      if ($("volumeVal")) $("volumeVal").textContent = e.target.value;
+    };
+    $("volumeRange").onchange = async (e) => {
+      try {
+        await api("/api/controls", { method: "POST", body: JSON.stringify({ action: "volume", value: Number(e.target.value) }) });
+        toast(`Громкость: ${e.target.value}/15`);
+      } catch (err) { toast(err.message); }
+    };
+  }
+  if ($("notifToggle")) {
+    $("notifToggle").onchange = async (e) => {
+      try {
+        await api("/api/settings", { method: "POST", body: JSON.stringify({ notifications_enabled: e.target.checked }) });
+        toast(e.target.checked ? "Показ уведомлений Windows включён" : "Уведомления Windows выключены");
+        refreshStatus();
+      } catch (err) {
+        toast(err.message);
+        e.target.checked = !e.target.checked;
+      }
+    };
+  }
+  const sendScore = async (left, right) => {
+    try {
+      await api("/api/scoreboard", { method: "POST", body: JSON.stringify({ left, right }) });
+      if ($("scoreLeft")) $("scoreLeft").value = String(left);
+      if ($("scoreRight")) $("scoreRight").value = String(right);
+      refreshStatus();
+    } catch (err) { toast(err.message); }
+  };
+  if ($("scoreSendBtn")) {
+    $("scoreSendBtn").onclick = () => sendScore(Number($("scoreLeft")?.value || 0), Number($("scoreRight")?.value || 0));
+  }
+  if ($("scoreResetBtn")) $("scoreResetBtn").onclick = () => sendScore(0, 0);
+  if ($("alertSendBtn")) {
+    $("alertSendBtn").onclick = async () => {
+      const text = ($("alertTextInput")?.value || "").trim();
+      if (!text) return toast("Введите текст оповещения");
+      const icon = $("alertIconSel")?.value || "bell";
+      try {
+        await api("/api/alert", { method: "POST", body: JSON.stringify({ text, icon, duration_sec: 10 }) });
+        toast("Оповещение отправлено на 10 сек");
+      } catch (err) { toast(err.message); }
+    };
+  }
+}
+
 (async () => {
   initDialogFallbacks();
   wireEvents();
@@ -2063,6 +2086,7 @@ function initDates() {
   initOnboarding();
   initAutoScenes();
   initNowPlaying();
+  initV19Extras();
   initDates();
   initPainter();
   initHardware();

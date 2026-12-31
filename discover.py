@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import importlib
 import json
-import os
 import random
 import re
 import threading
 import time
-import urllib.request
 from pathlib import Path
+
+import net_guard
 
 try:
     import discover_providers
@@ -350,15 +350,22 @@ def _validate_noto_payload(data: object) -> list[dict] | None:
     return out
 
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
+_NOTO_ALLOWED_HOSTS = frozenset({"googlefonts.github.io"})
+_noto_mem_cache: dict[str, tuple[float, list[dict]]] = {}
 
 
 def _fetch_upstream_noto() -> dict:
-    req = urllib.request.Request(NOTO_API_URL, headers={"User-Agent": "ditoo-studio/1.5"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        raw = resp.read(MAX_CATALOG_BYTES + 1)
-    if len(raw) > MAX_CATALOG_BYTES:
-        raise ValueError("Catalog response exceeds size limit")
-    return json.loads(raw.decode("utf-8"))
+    data = net_guard.fetch_public_json(
+        NOTO_API_URL,
+        method="GET",
+        allowed_hosts=_NOTO_ALLOWED_HOSTS,
+        max_bytes=MAX_CATALOG_BYTES,
+        read_timeout=10.0,
+        user_agent="ditoo-studio/1.9",
+    )
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected Noto catalog payload")
+    return data
 
 
 def _read_cache(cache_path: Path) -> tuple[list[dict] | None, float]:
@@ -366,25 +373,22 @@ def _read_cache(cache_path: Path) -> tuple[list[dict] | None, float]:
         return None, 0.0
     try:
         mtime = cache_path.stat().st_mtime
+        ckey = str(cache_path)
+        mem = _noto_mem_cache.get(ckey)
+        if mem is not None and mem[0] == mtime:
+            return mem[1], mtime
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
         validated = _validate_noto_payload(payload)
+        if validated is not None:
+            _noto_mem_cache[ckey] = (mtime, validated)
         return validated, mtime
     except Exception:
         return None, 0.0
 
 
 def _write_cache(cache_path: Path, payload: dict) -> None:
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.parent / f"noto_catalog.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, cache_path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    net_guard.atomic_write_json(cache_path, payload, indent=None)
+    _noto_mem_cache.pop(str(cache_path), None)
 
 
 def _load_noto_items(data_dir: Path, refresh: bool = False) -> tuple[list[dict], bool]:

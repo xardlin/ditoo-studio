@@ -1,20 +1,17 @@
 """Zero-auth live catalog providers: Divoom Cloud, Pixel Frames (GitHub), LaMetric."""
 from __future__ import annotations
 
-import http.client
 import io
-import ipaddress
 import json
-import os
 import re
-import socket
-import ssl
 import threading
 import time
 import urllib.parse
 from pathlib import Path
 
 from PIL import Image
+
+import net_guard
 
 MAX_JSON_BYTES = 2 * 1024 * 1024
 CONNECT_TIMEOUT_SEC = 4.0
@@ -95,57 +92,15 @@ LAMETRIC_CATEGORIES: list[dict[str, str]] = [
     {"id": "sport", "label": "⚽ Спорт"},
 ]
 
-_SSL_CTX = ssl.create_default_context()
-_USER_AGENT = "ditoo-studio/1.2"
+_USER_AGENT = "ditoo-studio/1.9"
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    net_guard.atomic_write_bytes(path, data)
 
 
 def _resolve_public_ip(url: str, allowed_hosts: frozenset[str] = ALLOWED_PROVIDER_HOSTS) -> tuple[str, str, int, str]:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError("Only https:// URLs are allowed")
-    host = parsed.hostname.lower()
-    if host not in allowed_hosts:
-        raise ValueError(f"Host not allowed: {host}")
-    port = parsed.port or 443
-    if port != 443:
-        raise ValueError("Only port 443 is allowed")
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    if not infos:
-        raise ValueError(f"DNS resolution failed for {host}")
-    pinned_ip = ""
-    for info in infos:
-        ip_str = info[4][0]
-        ip = ipaddress.ip_address(ip_str)
-        if (
-            not ip.is_global
-            or ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            raise ValueError(f"Disallowed non-global IP resolved for {host}")
-        if not pinned_ip:
-            pinned_ip = ip_str
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    return host, pinned_ip, port, path
+    return net_guard.resolve_public_ip(url, allowed_hosts=allowed_hosts)
 
 
 def _http_request_json(
@@ -158,58 +113,17 @@ def _http_request_json(
     connect_timeout: float = CONNECT_TIMEOUT_SEC,
     read_timeout: float = READ_TIMEOUT_SEC,
 ) -> object:
-    cur_url = url
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else None
-    max_redirects = 3 if method == "GET" else 0
-    for _ in range(max_redirects + 1):
-        host, pinned_ip, port, path = _resolve_public_ip(cur_url, allowed_hosts=allowed_hosts)
-        conn = http.client.HTTPSConnection(host, port, timeout=read_timeout, context=_SSL_CTX)
-        raw_sock = None
-        try:
-            raw_sock = socket.create_connection((pinned_ip, port), timeout=connect_timeout)
-            raw_sock.settimeout(read_timeout)
-            try:
-                tls_sock = _SSL_CTX.wrap_socket(raw_sock, server_hostname=host)
-            except Exception:
-                raw_sock.close()
-                raise
-            tls_sock.settimeout(read_timeout)
-            conn.sock = tls_sock
-            headers = {
-                "Host": host,
-                "User-Agent": _USER_AGENT,
-                "Accept": "application/json",
-            }
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-                headers["Content-Length"] = str(len(body))
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            if resp.status in (301, 302, 303, 307, 308):
-                if method != "GET":
-                    raise RuntimeError(f"Unexpected redirect HTTP {resp.status} on {method}")
-                loc = resp.getheader("Location")
-                if not loc:
-                    raise RuntimeError("Empty redirect location")
-                next_url = urllib.parse.urljoin(cur_url, loc)
-                # Validate redirect host/port/IP before following
-                _resolve_public_ip(next_url, allowed_hosts=allowed_hosts)
-                cur_url = next_url
-                continue
-            if resp.status != 200:
-                raise RuntimeError(f"Upstream HTTP {resp.status}")
-            buf = bytearray()
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    raise RuntimeError("Upstream JSON response exceeds size cap")
-            return json.loads(buf.decode("utf-8"))
-        finally:
-            conn.close()
-    raise RuntimeError("Too many redirects")
+    return net_guard.fetch_public_json(
+        url,
+        method=method,
+        payload=payload,
+        allowed_hosts=allowed_hosts,
+        max_bytes=max_bytes,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        max_redirects=3,
+        user_agent=_USER_AGENT,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +436,7 @@ def fetch_divoom_gif_bytes(data_dir: Path, gallery_id: str) -> bytes:
 # ---------------------------------------------------------------------------
 _PF_HOSTS = frozenset({"raw.githubusercontent.com"})
 _pf_cache_lock = threading.Lock()
+_pf_mem_cache: dict[str, tuple[float, list[dict]]] = {}
 
 _PF_TAG_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("space", ("space", "galaxy", "planet", "rocket", "ufo", "alien", "moon", "mars", "earth", "comet", "nebula", "starfield", "orbit", "astronaut")),
@@ -585,7 +500,13 @@ def _read_pf_cache(cache_path: Path) -> tuple[list[dict], bool]:
     try:
         if not cache_path.is_file():
             return [], False
-        age = time.time() - cache_path.stat().st_mtime
+        st = cache_path.stat()
+        mtime = st.st_mtime
+        age = time.time() - mtime
+        ckey = str(cache_path)
+        mem = _pf_mem_cache.get(ckey)
+        if mem is not None and mem[0] == mtime:
+            return mem[1], age < PF_CACHE_TTL_SEC
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
         if not isinstance(payload, list):
             return [], False
@@ -598,6 +519,7 @@ def _read_pf_cache(cache_path: Path) -> tuple[list[dict], bool]:
                 items.append(norm)
         if not items:
             return [], False
+        _pf_mem_cache[ckey] = (mtime, items)
         return items, age < PF_CACHE_TTL_SEC
     except (OSError, ValueError):
         return [], False
@@ -627,6 +549,7 @@ def load_pixel_frames(data_dir: Path, refresh: bool = False) -> tuple[list[dict]
         encoded = json.dumps(merged, ensure_ascii=False).encode("utf-8")
         with _pf_cache_lock:
             _atomic_write_bytes(cache_path, encoded)
+            _pf_mem_cache.pop(str(cache_path), None)
         return merged, False
     except Exception:
         return cached, True

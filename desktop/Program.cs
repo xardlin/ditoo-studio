@@ -239,11 +239,14 @@ namespace DitooStudio
         private bool _forceExit;
         private bool _balloonShown;
         private bool _ready;
+        private bool _startupStarted;
+        private readonly bool _startMinimized;
         private readonly Icon _appIcon;
 
         public MainForm(bool startMinimized, int preferredPort, EventWaitHandle showEvent, EventWaitHandle exitEvent)
         {
             _preferredPort = preferredPort;
+            _startMinimized = startMinimized;
             _showEvent = showEvent;
             _exitEvent = exitEvent;
             _appRoot = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
@@ -275,7 +278,6 @@ namespace DitooStudio
             Controls.Add(_splashLabel);
 
             _job = NativeMethods.CreateKillOnCloseJob();
-            StartIpcListeners();
 
             var menu = new ContextMenuStrip();
             _statusItem = new ToolStripMenuItem("◌ Запуск Ditoo Studio…") { Enabled = false };
@@ -327,8 +329,6 @@ namespace DitooStudio
                 WindowState = FormWindowState.Minimized;
                 Opacity = 0;
             }
-            StartStatusPolling();
-            Task.Run(() => StartBackendAndLoad(startMinimized));
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -337,9 +337,36 @@ namespace DitooStudio
             NativeMethods.ApplyDarkTitleBar(Handle);
         }
 
+        private void UiPost(Action action)
+        {
+            if (_forceExit || IsDisposed || Disposing) return;
+            try
+            {
+                if (IsHandleCreated)
+                    BeginInvoke(action);
+                else
+                    HandleCreated += (s, e) => { if (!_forceExit && !IsDisposed && !Disposing) try { BeginInvoke(action); } catch { } };
+            }
+            catch { }
+        }
+
         private void OnFirstShown(object sender, EventArgs e)
         {
             NativeMethods.ApplyDarkTitleBar(Handle);
+            if (!_startupStarted)
+            {
+                _startupStarted = true;
+                StartIpcListeners();
+                StartStatusPolling();
+                Task.Run(() =>
+                {
+                    try { StartBackendAndLoad(_startMinimized); }
+                    catch (Exception ex)
+                    {
+                        UiPost(() => { _splashLabel.Text = "Ошибка запуска:\n" + ex.Message; });
+                    }
+                });
+            }
             if (Opacity == 0)
             {
                 Hide();
@@ -443,8 +470,8 @@ namespace DitooStudio
                     {
                         int idx = WaitHandle.WaitAny(handles, 500);
                         if (_forceExit || IsDisposed) break;
-                        if (idx == 0) BeginInvoke((Action)RestoreWindow);
-                        else if (idx == 1) { BeginInvoke((Action)QuitApp); break; }
+                        if (idx == 0) UiPost(RestoreWindow);
+                        else if (idx == 1) { UiPost(QuitApp); break; }
                     }
                     catch (ObjectDisposedException) { break; }
                     catch (InvalidOperationException) { break; }
@@ -533,8 +560,7 @@ namespace DitooStudio
             {
                 _ownsLauncher = false;
                 _ready = true;
-                if (!_forceExit && !IsDisposed)
-                    BeginInvoke((Action)(() => InitWebViewOrFallback(startMinimized)));
+                UiPost(() => InitWebViewOrFallback(startMinimized));
                 return;
             }
 
@@ -563,8 +589,7 @@ namespace DitooStudio
             }
             catch (Exception ex)
             {
-                if (!_forceExit && !IsDisposed)
-                    BeginInvoke((Action)(() => _splashLabel.Text = "Не удалось запустить сервер:\n" + ex.Message));
+                UiPost(() => _splashLabel.Text = "Не удалось запустить сервер:\n" + ex.Message);
                 return;
             }
             var deadline = DateTime.UtcNow.AddSeconds(30);
@@ -601,13 +626,11 @@ namespace DitooStudio
                 string msg = (_launcherProc != null && _launcherProc.HasExited)
                     ? ("Сервер завершился (код " + _launcherProc.ExitCode + ").\nПроверьте logs\\server.log")
                     : "Сервер Ditoo Studio не ответил за 30 сек.\nПроверьте logs\\server.log";
-                if (!_forceExit && !IsDisposed)
-                    BeginInvoke((Action)(() => _splashLabel.Text = msg));
+                UiPost(() => _splashLabel.Text = msg);
                 return;
             }
             _ready = true;
-            if (!_forceExit && !IsDisposed)
-                BeginInvoke((Action)(() => InitWebViewOrFallback(startMinimized)));
+            UiPost(() => InitWebViewOrFallback(startMinimized));
         }
 
         private async void InitWebViewOrFallback(bool startMinimized)
@@ -629,6 +652,17 @@ namespace DitooStudio
                 _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
                 _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
                 _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+                _webView.CoreWebView2.ProcessFailed += (s, e) =>
+                {
+                    if (_forceExit || IsDisposed || _webView == null) return;
+                    try
+                    {
+                        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited
+                            || e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+                            _webView.Reload();
+                    }
+                    catch { }
+                };
                 _webView.CoreWebView2.NewWindowRequested += (s, e) =>
                 {
                     e.Handled = true;
@@ -649,6 +683,11 @@ namespace DitooStudio
             }
             catch
             {
+                if (_webView != null)
+                {
+                    try { _webView.Dispose(); } catch { }
+                    _webView = null;
+                }
                 _splashLabel.Text = "WebView2 Runtime не найден.\nОткрываю в окне браузера: " + _serverUrl;
                 if (!startMinimized) OpenAppFallback();
             }
@@ -686,9 +725,15 @@ namespace DitooStudio
         {
             try
             {
-                using (var wc = new WebClient { Encoding = Encoding.UTF8 })
+                var req = (HttpWebRequest)WebRequest.Create(_serverUrl + "/");
+                req.Method = "GET";
+                req.Timeout = 2000;
+                req.ReadWriteTimeout = 2000;
+                req.AllowAutoRedirect = false;
+                using (var resp = req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 {
-                    string html = wc.DownloadString(_serverUrl + "/");
+                    string html = sr.ReadToEnd();
                     var cm = Regex.Match(html, "name=\"ditoo-csrf\" content=\"([^\"]+)\"");
                     if (cm.Success) _csrfToken = cm.Groups[1].Value;
                 }
@@ -1040,6 +1085,7 @@ namespace DitooStudio
                     _launcherProc.Kill();
             }
             catch { }
+            try { if (_launcherProc != null) { _launcherProc.Dispose(); _launcherProc = null; } } catch { }
             try { if (_job != IntPtr.Zero) NativeMethods.CloseHandle(_job); } catch { }
             try { if (_appIcon != null && _appIcon != SystemIcons.Application) _appIcon.Dispose(); } catch { }
         }

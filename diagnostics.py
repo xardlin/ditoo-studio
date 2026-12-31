@@ -14,6 +14,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import net_guard
+
 RING_MAX_LINES = 200
 RING_MAX_CHARS = 24_000
 UPDATE_CACHE_SEC = 6 * 3600
@@ -183,13 +185,15 @@ def check_latest_release(
     req = urllib.request.Request(url, headers=headers)
     try:
         with _UPDATE_OPENER.open(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("Response too large")
+            data = json.loads(raw.decode("utf-8"))
             etag = resp.headers.get("ETag", "")
     except urllib.error.HTTPError as exc:
         if exc.code == 304 and cache:
             cache["checked_at"] = now
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+            net_guard.atomic_write_json(cache_path, cache, indent=2)
             latest = str(cache.get("latest_version") or current_version)
             return {
                 **cache,
@@ -224,10 +228,7 @@ def check_latest_release(
         "release_url": str(data.get("html_url") or ""),
         "assets": assets,
     }
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(cache_path)
+    net_guard.atomic_write_json(cache_path, result, indent=2)
     return {
         **result,
         "current_version": current_version,

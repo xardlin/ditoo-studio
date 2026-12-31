@@ -10,6 +10,7 @@ Sources:
 from __future__ import annotations
 
 import base64
+import threading
 import zlib
 from pathlib import Path
 from typing import Callable
@@ -18,15 +19,17 @@ from PIL import Image
 
 SIZE = 16
 GIFS_DIR = Path(__file__).resolve().parent / "assets" / "gifs"
+_CACHE_LOCK = threading.Lock()
 _GIF_CACHE: dict[str, list[tuple[bytes, int]]] = {}
 _PACK_CACHE: dict[str, list[tuple[bytes, int]]] = {}
 
 
 def decode_pack(key: str, b64: str, delay_ms: int = 120) -> list[tuple[bytes, int]]:
     """Decode compact zlib-compressed indexed 16x16 animation pack."""
-    cached = _PACK_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _CACHE_LOCK:
+        cached = _PACK_CACHE.get(key)
+        if cached is not None:
+            return cached
     raw = zlib.decompress(base64.b64decode(b64))
     n_frames = raw[0]
     n_colors = raw[1]
@@ -42,15 +45,17 @@ def decode_pack(key: str, b64: str, delay_ms: int = 120) -> list[tuple[bytes, in
             j = p * 3
             out[j], out[j + 1], out[j + 2] = c[0], c[1], c[2]
         frames.append((bytes(out), delay_ms))
-    _PACK_CACHE[key] = frames
+    with _CACHE_LOCK:
+        _PACK_CACHE[key] = frames
     return frames
 
 
 def load_glam_gif(name: str, fallback_delay: int = 120) -> list[tuple[bytes, int]]:
     """Load animated 16x16 GIF from assets/gifs/ with full RGBA compositing."""
-    cached = _GIF_CACHE.get(name)
-    if cached is not None:
-        return cached
+    with _CACHE_LOCK:
+        cached = _GIF_CACHE.get(name)
+        if cached is not None:
+            return cached
     path = GIFS_DIR / f"{name}.gif"
     if not path.exists():
         # Graceful fallback only if GIF asset is missing on disk
@@ -81,7 +86,8 @@ def load_glam_gif(name: str, fallback_delay: int = 120) -> list[tuple[bytes, int
                 canvas = prev_canvas.copy()
             else:
                 canvas = comp
-    _GIF_CACHE[name] = frames
+    with _CACHE_LOCK:
+        _GIF_CACHE[name] = frames
     return frames
 
 

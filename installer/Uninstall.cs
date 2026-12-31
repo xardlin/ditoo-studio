@@ -82,8 +82,10 @@ namespace DitooUninstall
             {
                 try
                 {
-                    var p = Process.Start(new ProcessStartInfo(exe, "--exit") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = appDir });
-                    if (p != null) p.WaitForExit(10000);
+                    using (var p = Process.Start(new ProcessStartInfo(exe, "--exit") { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = appDir }))
+                    {
+                        if (p != null) p.WaitForExit(10000);
+                    }
                 }
                 catch { }
                 bool stillRunning = false;
@@ -154,16 +156,22 @@ namespace DitooUninstall
                 + "if ((Test-Path -LiteralPath '" + escDir + "') -and -not (Get-ChildItem -LiteralPath '" + escDir + "' -Force -ErrorAction SilentlyContinue)) { "
                 + "Remove-Item -LiteralPath '" + escDir + "' -Force -ErrorAction SilentlyContinue }";
             string encodedCmd = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
-            Process psProc = null;
             try
             {
-                psProc = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -EncodedCommand " + encodedCmd)
+                using (var psProc = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -EncodedCommand " + encodedCmd)
                 {
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     WindowStyle = ProcessWindowStyle.Hidden,
                     WorkingDirectory = Path.GetTempPath()
-                });
+                }))
+                {
+                    if (psProc == null)
+                    {
+                        Environment.ExitCode = 1;
+                        return;
+                    }
+                }
             }
             catch (Exception px)
             {
@@ -172,14 +180,8 @@ namespace DitooUninstall
                 Environment.ExitCode = 1;
                 return;
             }
-            if (psProc == null)
-            {
-                Environment.ExitCode = 1;
-                return;
-            }
 
-            // 5. Remove marker and shared Windows integration (ONLY when this copy owns registration).
-            try { if (File.Exists(markerPath)) File.Delete(markerPath); } catch { }
+            // 5. Remove shared Windows integration first, then delete the ownership marker last.
             if (matchesReg)
             {
                 try
@@ -215,6 +217,7 @@ namespace DitooUninstall
                 }
                 catch { }
             }
+            try { if (File.Exists(markerPath)) File.Delete(markerPath); } catch { }
 
             if (!silent)
                 MessageBox.Show("Ditoo Studio удалён.\nВаши GIF и настройки сохранены в %LOCALAPPDATA%\\DitooStudio\\data.", "Ditoo Studio", MessageBoxButtons.OK, MessageBoxIcon.Information);

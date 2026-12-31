@@ -24,6 +24,7 @@ REPO = "xardlin/ditoo-studio"
 
 UPDATE_FILES = [
     "VERSION",
+    "net_guard.py",
     "protocol.py",
     "ble_manager.py",
     "themes.py",
@@ -34,6 +35,7 @@ UPDATE_FILES = [
     "weather_text.py",
     "scenes.py",
     "now_playing.py",
+    "notifications.py",
     "diagnostics.py",
     "discover.py",
     "discover_providers.py",
@@ -43,6 +45,7 @@ UPDATE_FILES = [
     "static/index.html",
     "static/style.css",
     "static/app.js",
+    "static/painter.js",
     "assets/weather_hd/clear-day.png",
     "assets/weather_hd/clear-night.png",
     "assets/weather_hd/partly-cloudy-day.png",
@@ -96,7 +99,7 @@ def _find_uv() -> Path | None:
     return Path(which) if which else None
 
 
-def build_release(version: str, seq: int, notes: str, dry_run: bool = False) -> Path:
+def build_release(version: str, seq: int, notes: str, dry_run: bool = False, build_portable: bool = True) -> Path:
     if not KEY_FILE.exists():
         raise SystemExit(f"Signing key missing: {KEY_FILE}")
     sk = SigningKey(bytes.fromhex(KEY_FILE.read_text(encoding="utf-8").strip()))
@@ -142,36 +145,41 @@ def build_release(version: str, seq: int, notes: str, dry_run: bool = False) -> 
 
     # 2. Full Windows portable archive (includes bootstrap + optional uv.exe)
     port_zip = out_dir / f"DitooStudio-v{version}-Windows-Portable.zip"
-    uv_bin = _find_uv()
-    with zipfile.ZipFile(port_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for rel in UPDATE_FILES + PORTABLE_EXTRAS:
-            src = APP_DIR / rel
-            if src.exists():
-                zf.write(src, arcname=f"DitooStudio/{rel}")
-        if uv_bin and uv_bin.exists():
-            zf.write(uv_bin, arcname="DitooStudio/bootstrap/uv.exe")
-        zf.write(manifest_path, arcname="DitooStudio/state/initial-manifest.json")
-        initial_active = json.dumps(
-            {
-                "version": version,
-                "previous_version": "",
-                "release_sequence": seq,
-                "use_root": True,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        zf.writestr("DitooStudio/state/active.json", initial_active)
+    if build_portable:
+        uv_bin = _find_uv()
+        with zipfile.ZipFile(port_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel in UPDATE_FILES + PORTABLE_EXTRAS:
+                src = APP_DIR / rel
+                if src.exists():
+                    zf.write(src, arcname=f"DitooStudio/{rel}")
+            if uv_bin and uv_bin.exists():
+                zf.write(uv_bin, arcname="DitooStudio/bootstrap/uv.exe")
+            zf.write(manifest_path, arcname="DitooStudio/state/initial-manifest.json")
+            initial_active = json.dumps(
+                {
+                    "version": version,
+                    "previous_version": "",
+                    "release_sequence": seq,
+                    "use_root": True,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            zf.writestr("DitooStudio/state/active.json", initial_active)
+        sum_files = (upd_zip, manifest_path, sig_path, port_zip)
+    else:
+        sum_files = (upd_zip, manifest_path, sig_path)
 
     sums = "\n".join(
-        f"{_sha256(p)}  {p.name}" for p in (upd_zip, manifest_path, sig_path, port_zip)
+        f"{_sha256(p)}  {p.name}" for p in sum_files
     ) + "\n"
     sums_path = out_dir / "SHA256SUMS.txt"
     sums_path.write_text(sums, encoding="utf-8")
 
     print(f"Built v{version} (seq={seq}) in {out_dir}")
     print(f"  {upd_zip.name}: {upd_zip.stat().st_size:,} B")
-    print(f"  {port_zip.name}: {port_zip.stat().st_size:,} B (uv={'yes' if uv_bin else 'no'})")
+    if build_portable:
+        print(f"  {port_zip.name}: {port_zip.stat().st_size:,} B")
 
     if dry_run:
         return out_dir

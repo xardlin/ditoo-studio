@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-import ipaddress
 import logging
 import math
 import os
@@ -15,9 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import asdict
 from datetime import date, datetime
 from pathlib import Path
@@ -26,6 +23,8 @@ from urllib.parse import urlparse
 import uvicorn
 from bleak.exc import BleakError
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
@@ -38,12 +37,14 @@ if str(BASE_DIR) not in sys.path:
 import diagnostics  # noqa: E402
 import discover  # noqa: E402
 import discover_providers  # noqa: E402
+import net_guard  # noqa: E402
+import notifications  # noqa: E402
 import now_playing  # noqa: E402
 import protocol  # noqa: E402
 import scenes  # noqa: E402
 import themes  # noqa: E402
 from ble_manager import DitooBleManager  # noqa: E402
-from media_import import MediaLibrary, preview_upload_to_16x16, rgb_to_hex_list  # noqa: E402
+from media_import import MediaLibrary, _encode_within_ble_budget, preview_upload_to_16x16, rgb_to_hex_list  # noqa: E402
 from weather_text import (  # noqa: E402
     WEATHER_CACHE_SEC,
     StudioSettings,
@@ -99,6 +100,7 @@ class StudioController:
         self.library = MediaLibrary(data_dir, seed_dir=BASE_DIR / "assets" / "gifs")
         self.dates = scenes.SpecialDatesStore(data_dir)
         self.now_playing = now_playing.NowPlayingMonitor()
+        self.notifications = notifications.NotificationsMonitor()
         self.weather = WeatherData(city=self.settings.city)
         self.enable_ble = enable_ble
         self.ble = DitooBleManager(
@@ -124,9 +126,15 @@ class StudioController:
         self._np_saved_mode: str = ""
         self._np_saved_id: str = ""
         self._np_saved_clock_style: str = ""
+        self._alert_until: float = 0.0
+        self._alert_saved_mode: str = ""
+        self._alert_saved_id: str = ""
+        self._alert_saved_clock_style: str = ""
+        self._updating: bool = False
         self._bg_task: asyncio.Task | None = None
         self._restore_task: asyncio.Task | None = None
         self._restore_gen: int = 0
+        self._mode_gen: int = 0
         self._stopping: bool = False
         self._media_lock = asyncio.Lock()
         self._themes_meta: list[dict] = themes.list_themes_meta()
@@ -136,10 +144,23 @@ class StudioController:
         self._mix_paused = False
 
     def _suppress_now_playing_on_manual(self) -> None:
+        self._mode_gen += 1
         if self._np_active and self._np_track:
             self._np_suppressed_key = self._np_track.track_key
             self._np_active = False
             self._np_paused_at = 0.0
+        self._alert_until = 0.0
+
+    async def _enter_manual_mode(self, mode: str = "keep", item_id: str = "", *, save: bool = True, wake: bool = True) -> None:
+        """Centralized transition for manual/hardware modes so scheduler & NP won't clobber them."""
+        self._suppress_now_playing_on_manual()
+        if wake:
+            await self._ensure_screen_awake()
+        self.settings.active_mode = mode
+        if item_id or mode in ("keep", "clock", "weather", "text", "paint", "cloud", "custom_channel", "native_clock", "scoreboard"):
+            self.settings.active_id = item_id
+        if save:
+            save_settings(self.settings_path, self.settings)
 
     def _schedule_restore(self) -> None:
         if self._stopping:
@@ -199,7 +220,7 @@ class StudioController:
         w = await asyncio.to_thread(fetch_weather_sync, self.settings.city)
         if w.ok or not self.weather.ok:
             self.weather = w
-        if w.ok and w.temp_c is not None and self.ble.connected:
+        if w.ok and w.temp_c is not None and self.ble.connected and self.settings.active_mode != "off":
             op, payload = protocol.build_weather(w.temp_c, protocol.wmo_to_divoom_icon(w.code))
             await self.ble.send_command(op, payload)
         return self.weather
@@ -207,16 +228,26 @@ class StudioController:
     async def restore_state(self) -> None:
         if not self.ble.connected:
             return
-        self.settings.preferred_address = self.ble.status.device_address or self.settings.preferred_address
-        save_settings(self.settings_path, self.settings)
+        new_addr = self.ble.status.device_address or self.settings.preferred_address
+        if new_addr != self.settings.preferred_address:
+            self.settings.preferred_address = new_addr
+            save_settings(self.settings_path, self.settings)
         mode = self.settings.active_mode
+        saved_id = self.settings.active_id
+        my_mode_gen = self._mode_gen
         if mode == "off":
             await self.apply_screen_off()
             return
         br = scheduled_brightness(self.settings)
-        await self.ble.send_command(*protocol.build_brightness(br))
-        self._last_brightness = br
+        if await self.ble.send_command(*protocol.build_brightness(br)):
+            self._last_brightness = br
+        if self._np_active:
+            # Force _tick_now_playing to re-render the current track on reconnect.
+            self._np_last_key = ""
+            return
         await self.refresh_weather(force=False)
+        if my_mode_gen != self._mode_gen:
+            return
         if mode in ("theme", "theme_mix", "favorites_mix", "media", "playlist", "weather"):
             if self._restore_fail_count >= 2:
                 self._mix_paused = True
@@ -227,12 +258,14 @@ class StudioController:
                 )
                 return
             await asyncio.sleep(0.35)
+            if my_mode_gen != self._mode_gen or not self.ble.connected:
+                return
             if mode == "theme":
-                ok = await self.apply_theme(self.settings.active_id)
+                ok = await self.apply_theme(saved_id)
             elif mode == "weather":
                 ok = await self.apply_weather_scene()
             elif mode == "media":
-                ok = await self.apply_media(self.settings.active_id) if self.settings.active_id else True
+                ok = await self.apply_media(saved_id) if saved_id else True
             elif mode == "playlist":
                 ok = await self._advance_playlist(force=True)
             elif mode == "favorites_mix":
@@ -315,8 +348,8 @@ class StudioController:
         self._reset_restore_breaker()
         br = scheduled_brightness(self.settings)
         if self.ble.connected:
-            await self.ble.send_command(*protocol.build_brightness(br))
-            self._last_brightness = br
+            if await self.ble.send_command(*protocol.build_brightness(br)):
+                self._last_brightness = br
             await asyncio.sleep(0.15)
         if mode == "theme" and tid in themes.THEMES:
             return await self.apply_theme(tid)
@@ -415,6 +448,7 @@ class StudioController:
         if anim is None:
             raise ValueError("Файл не найден")
         self._suppress_now_playing_on_manual()
+        my_mode_gen = self._mode_gen
         prev_mode, prev_id = self.settings.active_mode, self.settings.active_id
         self.settings.active_mode = "media"
         self.settings.active_id = item_id
@@ -429,7 +463,7 @@ class StudioController:
         sent = await self.ble.send_animation(anim)
         if sent:
             self._reset_restore_breaker()
-        elif not getattr(self.ble, "_last_anim_superseded", False):
+        elif my_mode_gen == self._mode_gen and not getattr(self.ble, "_last_anim_superseded", False):
             self.settings.active_mode = prev_mode
             self.settings.active_id = prev_id
             save_settings(self.settings_path, self.settings)
@@ -540,15 +574,50 @@ class StudioController:
             save_settings(self.settings_path, self.settings)
             await self.apply_screen_off()
 
-    async def _restore_saved_after_np(self) -> None:
-        saved_mode = self._np_saved_mode
-        saved_id = self._np_saved_id
-        saved_clock_style = self._np_saved_clock_style
-        self._np_active = False
-        self._np_paused_at = 0.0
-        self._np_last_key = ""
+    async def push_alert(
+        self,
+        text: str,
+        *,
+        icon: str = "bell",
+        color: tuple[int, int, int] = (255, 190, 225),
+        duration_sec: int = 12,
+    ) -> bool:
+        """Show a temporary 16x16 alert icon + scrolling text and auto-restore afterwards."""
+        now = time.time()
+        if self._alert_until <= now:
+            if self._np_active:
+                self._alert_saved_mode = self._np_saved_mode
+                self._alert_saved_id = self._np_saved_id
+                self._alert_saved_clock_style = self._np_saved_clock_style
+            else:
+                self._alert_saved_mode = self.settings.active_mode
+                self._alert_saved_id = self.settings.active_id
+                self._alert_saved_clock_style = self.settings.clock_style
+        dur = max(3, min(60, int(duration_sec)))
+        self._alert_until = now + dur
+        raw_frames = themes.render_alert_frames(text, icon=icon, color=color)
+        try:
+            anim_bytes, used_frames = _encode_within_ble_budget(raw_frames)
+        except ValueError:
+            used_frames = raw_frames[:1]
+            anim_bytes = protocol.encode_animation_frames(used_frames)
+        self.current_preview = [rgb_to_hex_list(rgb) for rgb, _ in used_frames[:16]]
+        self.current_delay_ms = used_frames[0][1] if used_frames else 120
+        if not self.ble.connected or self.settings.active_mode == "off":
+            return False
+        await self._ensure_screen_awake()
+        return await self.ble.send_animation(anim_bytes)
+
+    async def _restore_after_alert(self) -> None:
+        saved_mode = self._alert_saved_mode
+        saved_id = self._alert_saved_id
+        saved_clock = self._alert_saved_clock_style
+        self._alert_until = 0.0
         if not self.ble.connected or self.settings.active_mode == "off":
             return
+        await self._restore_saved_mode(saved_mode, saved_id, saved_clock)
+
+    async def _restore_saved_mode(self, saved_mode: str, saved_id: str, saved_clock_style: str) -> None:
         if saved_mode == "theme":
             if saved_id in themes.THEMES:
                 await self.apply_theme(saved_id)
@@ -591,6 +660,17 @@ class StudioController:
             except ValueError:
                 vj_idx = 0
             await self.ble.send_command(*protocol.build_vj(vj_idx))
+
+    async def _restore_saved_after_np(self) -> None:
+        saved_mode = self._np_saved_mode
+        saved_id = self._np_saved_id
+        saved_clock_style = self._np_saved_clock_style
+        self._np_active = False
+        self._np_paused_at = 0.0
+        self._np_last_key = ""
+        if not self.ble.connected or self.settings.active_mode == "off":
+            return
+        await self._restore_saved_mode(saved_mode, saved_id, saved_clock_style)
 
     async def _tick_now_playing(self) -> None:
         if not (self.settings.now_playing_enabled and self.ble.connected and self.now_playing.available):
@@ -635,8 +715,18 @@ class StudioController:
                 if self.settings.auto_brightness and self.settings.active_mode != "off":
                     br = scheduled_brightness(self.settings)
                     if br != self._last_brightness:
-                        await self.ble.send_command(*protocol.build_brightness(br))
-                        self._last_brightness = br
+                        if await self.ble.send_command(*protocol.build_brightness(br)):
+                            self._last_brightness = br
+                if self._alert_until > 0:
+                    if time.time() >= self._alert_until:
+                        await self._restore_after_alert()
+                    else:
+                        continue
+                if self.settings.notifications_enabled and self.settings.active_mode != "off":
+                    alert = await self.notifications.poll_new()
+                    if alert is not None:
+                        await self.push_alert(alert.summary_text, icon="bell", duration_sec=10)
+                        continue
                 if self.settings.now_playing_enabled:
                     await self._tick_now_playing()
                 if self.settings.auto_scenes and not self._np_active:
@@ -672,41 +762,7 @@ _ALLOWED_DISCOVER_SORTS = {"popular", "latest"}
 
 
 def _resolve_public_ip(url: str, allowed_hosts: set[str] | None = None) -> tuple[str, str, int, str]:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError("Разрешены только https:// ссылки")
-    host = parsed.hostname.lower()
-    if allowed_hosts is not None and host not in {h.lower() for h in allowed_hosts}:
-        raise ValueError("Источник не входит в список разрешённых")
-    port = parsed.port or 443
-    if allowed_hosts is not None and port != 443:
-        raise ValueError("Разрешён только порт 443")
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError("Не удалось разрешить домен") from exc
-    if not infos:
-        raise ValueError("Не удалось разрешить домен")
-    pinned_ip = ""
-    for info in infos:
-        ip_str = info[4][0]
-        ip = ipaddress.ip_address(ip_str)
-        if (
-            not ip.is_global
-            or ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            raise ValueError("Запрещён доступ к локальным/приватным адресам")
-        if not pinned_ip:
-            pinned_ip = ip_str
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    return host, pinned_ip, port, path
+    return net_guard.resolve_public_ip(url, allowed_hosts=allowed_hosts)
 
 
 def _fetch_public_media(
@@ -714,49 +770,21 @@ def _fetch_public_media(
     max_bytes: int = 8 * 1024 * 1024,
     allowed_hosts: set[str] | None = None,
 ) -> tuple[bytes, str]:
-    import http.client
-    import ssl
-
-    ctx = ssl.create_default_context()
-    cur_url = url
-    for _ in range(5):
-        host, pinned_ip, port, path = _resolve_public_ip(cur_url, allowed_hosts=allowed_hosts)
-        conn = http.client.HTTPSConnection(host, port, timeout=15, context=ctx)
-        raw_sock = None
-        try:
-            raw_sock = socket.create_connection((pinned_ip, port), timeout=15)
-            try:
-                conn.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-            except Exception:
-                raw_sock.close()
-                raise
-            conn.request("GET", path, headers={"Host": host, "User-Agent": "ditoo-studio/1.2"})
-            resp = conn.getresponse()
-            if resp.status in (301, 302, 303, 307, 308):
-                loc = resp.getheader("Location")
-                if not loc:
-                    raise ValueError("Пустой редирект")
-                cur_url = urllib.parse.urljoin(cur_url, loc)
-                continue
-            if resp.status != 200:
-                raise ValueError(f"Сервер вернул HTTP {resp.status}")
-            data = bytearray()
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                data.extend(chunk)
-                if len(data) > max_bytes:
-                    raise ValueError("Файл по ссылке превышает 8 МБ")
-            fname = Path(urllib.parse.urlparse(cur_url).path).name or "url_art.gif"
-            return bytes(data), fname
-        except ValueError:
-            raise
-        except Exception as exc:
-            raise ValueError(f"Не удалось скачать по ссылке: {exc}") from exc
-        finally:
-            conn.close()
-    raise ValueError("Слишком много редиректов")
+    try:
+        data, final_url = net_guard.fetch_public_bytes(
+            url,
+            allowed_hosts=allowed_hosts,
+            max_bytes=max_bytes,
+            read_timeout=15.0,
+            max_redirects=5,
+            user_agent="ditoo-studio/1.9",
+        )
+    except ValueError as exc:
+        if "допустимый размер" in str(exc):
+            raise ValueError("Файл по ссылке превышает 8 МБ") from exc
+        raise
+    fname = Path(urllib.parse.urlparse(final_url).path).name or "url_art.gif"
+    return data, fname
 
 
 _DISCOVER_RAW_CACHE_TTL = 60.0
@@ -972,6 +1000,19 @@ def _check_origin(request: Request, require_csrf: bool = False) -> bool:
     return True
 
 
+_ALLOWED_HOSTNAMES = {"127.0.0.1", "localhost", "testserver"}
+
+
+class _HostGuardMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        raw_host = (request.headers.get("host") or "").strip().lower()
+        if raw_host:
+            host = raw_host.split(":", 1)[0]
+            if host not in _ALLOWED_HOSTNAMES:
+                return JSONResponse({"error": "Forbidden host"}, status_code=403)
+        return await call_next(request)
+
+
 def create_app(controller: StudioController | None = None) -> Starlette:
     ctrl = controller or StudioController()
     active_port = int(os.environ.get("DITOO_PORT", str(DEFAULT_PORT)))
@@ -988,6 +1029,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         v = urllib.parse.quote(APP_VERSION, safe=".-_")
         html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={v}"', 1)
+        html = html.replace('src="/static/painter.js"', f'src="/static/painter.js?v={v}"', 1)
         html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={v}"', 1)
         inject = f'<meta name="ditoo-csrf" content="{CSRF_TOKEN}" />'
         html = html.replace("</head>", f"  {inject}\n</head>", 1)
@@ -1022,9 +1064,12 @@ def create_app(controller: StudioController | None = None) -> Starlette:
     async def api_update_apply(req: Request):
         if not _check_origin(req, require_csrf=True):
             return JSONResponse({"error": "Forbidden"}, status_code=403)
+        if ctrl._updating:
+            return JSONResponse({"error": "Обновление уже выполняется"}, status_code=409)
         updater_py = APP_ROOT / "bootstrap" / "updater.py"
         if not updater_py.exists():
             return JSONResponse({"error": "Модуль updater.py не найден"}, status_code=500)
+        ctrl._updating = True
 
         if os.environ.get("DITOO_SUPERVISED") == "1":
             async def _exit_for_supervisor() -> None:
@@ -1088,6 +1133,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             "now_playing": ctrl.now_playing.status_dict(
                 ctrl.settings.now_playing_enabled, ctrl._np_active, ctrl._np_track
             ),
+            "notifications": ctrl.notifications.status_dict(ctrl.settings.notifications_enabled),
+            "alert_active": ctrl._alert_until > time.time(),
             "special_today": ctrl.dates.get_for_today() if ctrl.settings.special_dates_enabled else None,
         })
 
@@ -1325,9 +1372,25 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 val = max(0, min(100, int(body.get("value", 70))))
                 ctrl.settings.brightness = val
                 ctrl.settings.auto_brightness = False
-                ctrl._last_brightness = val
+                if ctrl.settings.active_mode == "off":
+                    save_settings(ctrl.settings_path, ctrl.settings)
+                    if val > 0:
+                        sent = await ctrl.restore_after_screen_off()
+                        if ctrl.ble.connected and await ctrl.ble.send_command(*protocol.build_brightness(val)):
+                            ctrl._last_brightness = val
+                            sent = True
+                    else:
+                        sent = False
+                    return JSONResponse({"ok": True, "sent": sent, "screen_off": val == 0})
                 save_settings(ctrl.settings_path, ctrl.settings)
                 sent = await ctrl.ble.send_command(*protocol.build_brightness(val))
+                if sent:
+                    ctrl._last_brightness = val
+            elif action == "volume":
+                vol = max(0, min(15, int(body.get("value", ctrl.settings.volume))))
+                ctrl.settings.volume = vol
+                save_settings(ctrl.settings_path, ctrl.settings)
+                sent = await ctrl.ble.send_command(*protocol.build_volume(vol))
             elif action == "keyboard":
                 kb = {"prev": protocol.KB_PREV, "next": protocol.KB_NEXT, "toggle": protocol.KB_TOGGLE}.get(
                     str(body.get("value", "next")), protocol.KB_NEXT
@@ -1336,20 +1399,17 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             elif action == "nightlight":
                 col = hex_to_rgb(str(body.get("color", "#ff9b54")))
                 br = max(5, min(100, int(body.get("brightness", 35))))
-                await ctrl._ensure_screen_awake()
-                ctrl._exit_screen_off_if_needed()
+                await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_light(col, br, 0))
             elif action == "visualizer":
                 idx = max(0, min(11, int(body.get("index", 0))))
-                await ctrl._ensure_screen_awake()
-                ctrl._exit_screen_off_if_needed()
+                await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_visualizer(idx))
             elif action == "countdown":
                 mins = max(0, min(59, int(body.get("minutes", 25))))
                 on = bool(body.get("on", True))
                 if on:
-                    await ctrl._ensure_screen_awake()
-                    ctrl._exit_screen_off_if_needed()
+                    await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_countdown(mins, 0, on))
             elif action == "screen_on" or (action == "screen_off" and ctrl.settings.active_mode == "off"):
                 sent = await ctrl.restore_after_screen_off()
@@ -1429,6 +1489,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             "now_playing_show_cover",
             "now_playing_scroll_text",
             "special_dates_enabled",
+            "notifications_enabled",
         ):
             if bkey in body:
                 setattr(ctrl.settings, bkey, bool(body[bkey]))
@@ -1551,30 +1612,69 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         body = await _json_dict(req)
         if body is None:
             return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
-        pixels = body.get("pixels")
-        if not isinstance(pixels, list) or len(pixels) != 256:
-            return JSONResponse({"error": "Ожидается массив из 256 цветов"}, status_code=400)
-        rgb = bytearray(768)
-        for i, hx in enumerate(pixels):
-            r, g, b = hex_to_rgb(str(hx), (0, 0, 0))
-            j = i * 3
-            rgb[j], rgb[j + 1], rgb[j + 2] = r, g, b
-        raw_rgb = bytes(rgb)
+        raw_frames_in = body.get("frames")
+        try:
+            delay_ms = max(60, min(1000, int(body.get("delay_ms", 200))))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "Некорректная задержка кадра"}, status_code=400)
+        grids: list[list] = []
+        if isinstance(raw_frames_in, list) and raw_frames_in:
+            if len(raw_frames_in) > 12:
+                return JSONResponse({"error": "Максимум 12 кадров"}, status_code=400)
+            for gr in raw_frames_in:
+                if not isinstance(gr, list) or len(gr) != 256:
+                    return JSONResponse({"error": "Ожидается массив из 256 цветов в каждом кадре"}, status_code=400)
+                grids.append(gr)
+        else:
+            pixels = body.get("pixels")
+            if not isinstance(pixels, list) or len(pixels) != 256:
+                return JSONResponse({"error": "Ожидается массив из 256 цветов"}, status_code=400)
+            grids.append(pixels)
+
+        rgb_frames: list[tuple[bytes, int]] = []
+        for gr in grids:
+            rgb = bytearray(768)
+            for i, hx in enumerate(gr):
+                r, g, b = hex_to_rgb(str(hx), (0, 0, 0))
+                j = i * 3
+                rgb[j], rgb[j + 1], rgb[j + 2] = r, g, b
+            rgb_frames.append((bytes(rgb), delay_ms if len(grids) > 1 else 1000))
+
         saved_item = None
         if body.get("save"):
             from io import BytesIO
             from PIL import Image
-            img = Image.frombytes("RGB", (16, 16), raw_rgb)
+
+            imgs = [Image.frombytes("RGB", (16, 16), rb) for rb, _ in rgb_frames]
             buf = BytesIO()
-            img.save(buf, format="PNG")
             name = str(body.get("name") or "рисунок").strip()[:30]
+            if len(imgs) > 1:
+                imgs[0].save(
+                    buf,
+                    format="GIF",
+                    save_all=True,
+                    append_images=imgs[1:],
+                    duration=delay_ms,
+                    loop=0,
+                    disposal=2,
+                )
+                fname = f"{name}.gif"
+            else:
+                imgs[0].save(buf, format="PNG")
+                fname = f"{name}.png"
             async with ctrl._media_lock:
-                saved_item = await asyncio.to_thread(ctrl.library.add, buf.getvalue(), f"{name}.png")
+                saved_item = await asyncio.to_thread(ctrl.library.add, buf.getvalue(), fname)
+
         ctrl._suppress_now_playing_on_manual()
         ctrl.settings.active_mode = "paint"
         save_settings(ctrl.settings_path, ctrl.settings)
-        sent = await ctrl._push_frames([(raw_rgb, 1000)])
-        return JSONResponse({"ok": True, "sent": sent, "item": saved_item})
+        if len(rgb_frames) > 1:
+            try:
+                _anim, rgb_frames = _encode_within_ble_budget(rgb_frames)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+        sent = await ctrl._push_frames(rgb_frames)
+        return JSONResponse({"ok": True, "sent": sent, "item": saved_item, "frame_count": len(rgb_frames)})
 
     async def api_media_url(req: Request):
         if not _check_origin(req, require_csrf=True):
@@ -1619,9 +1719,15 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             anim: bytes | None = None
             if ctrl.settings.active_mode == "media" and ctrl.settings.active_id:
                 anim = ctrl.library.get_anim_bytes(ctrl.settings.active_id)
-            elif ctrl.settings.active_id in themes.THEMES:
+            elif (
+                ctrl.settings.active_mode in ("theme", "theme_mix", "favorites_mix")
+                and ctrl.settings.active_id in themes.THEMES
+            ):
                 _, _, fn = themes.THEMES[ctrl.settings.active_id]
-                anim = protocol.encode_animation_frames(fn()[:12])
+                try:
+                    anim, _ = _encode_within_ble_budget(fn()[:16])
+                except ValueError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=400)
             if not anim:
                 return JSONResponse({"error": "Сначала выберите тему или GIF"}, status_code=400)
             sent = await ctrl.ble.save_slot(slot, anim)
@@ -1647,15 +1753,13 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 sent = await ctrl.ble.send_command(*protocol.build_clock(idx, col, True, True, True, True))
             elif kind == "visualizer":
                 idx = max(0, min(11, int(body.get("index", 0))))
-                await ctrl._ensure_screen_awake()
-                ctrl._exit_screen_off_if_needed()
+                await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_visualizer(idx))
             elif kind == "light_effect":
                 eff = max(0, min(5, int(body.get("effect", 0))))
                 col = hex_to_rgb(str(body.get("color", "#ff9b54")))
                 br = max(5, min(100, int(body.get("brightness", ctrl.settings.brightness))))
-                await ctrl._ensure_screen_awake()
-                ctrl._exit_screen_off_if_needed()
+                await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_light(col, br, eff))
             elif kind == "sleep_aid":
                 mode = max(0, min(24, int(body.get("sound_mode", 0))))
@@ -1663,14 +1767,12 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 on = bool(body.get("on", True))
                 col = hex_to_rgb(str(body.get("color", "#ff8c42")))
                 if on:
-                    await ctrl._ensure_screen_awake()
-                    ctrl._exit_screen_off_if_needed()
+                    await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_sleep(mins, mode, 45, col, 30, on))
             elif kind == "game":
                 gid = max(0, min(len(protocol.DITOO_GAMES), int(body.get("id", 0))))
                 if gid > 0:
-                    await ctrl._ensure_screen_awake()
-                    ctrl._exit_screen_off_if_needed()
+                    await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_game(gid))
             elif kind == "cloud_channel":
                 ctrl._suppress_now_playing_on_manual()
@@ -1807,6 +1909,42 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             "settings": asdict(ctrl.settings),
         })
 
+    async def api_scoreboard(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        body = await _json_dict(req)
+        if body is None:
+            return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
+        try:
+            left = max(0, min(99, int(body.get("left", 0))))
+            right = max(0, min(99, int(body.get("right", 0))))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "Некорректный счёт (0..99)"}, status_code=400)
+        lcol = hex_to_rgb(str(body.get("left_color", "#ff6eaf")), (255, 110, 175))
+        rcol = hex_to_rgb(str(body.get("right_color", "#5fe1ff")), (95, 225, 255))
+        frame = themes.render_scoreboard_frame(left, right, lcol, rcol)
+        await ctrl._enter_manual_mode("scoreboard", f"{left}:{right}")
+        sent = await ctrl._push_frames([(frame, 1000)])
+        return JSONResponse({"ok": True, "sent": sent, "left": left, "right": right})
+
+    async def api_alert(req: Request):
+        if not _check_origin(req, require_csrf=True):
+            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        body = await _json_dict(req)
+        if body is None:
+            return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
+        text = str(body.get("text", "")).strip()
+        if not text:
+            return JSONResponse({"error": "Введите текст оповещения"}, status_code=400)
+        icon = str(body.get("icon", "bell")).strip().lower()
+        color = hex_to_rgb(str(body.get("color", "#ffbee1")), (255, 190, 225))
+        try:
+            dur = max(3, min(60, int(body.get("duration_sec", 12))))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "Некорректная длительность (3..60с)"}, status_code=400)
+        sent = await ctrl.push_alert(text, icon=icon, color=color, duration_sec=dur)
+        return JSONResponse({"ok": True, "sent": sent, "duration_sec": dur})
+
     async def _handle_bleak_error(_req: Request, _exc: BleakError) -> JSONResponse:
         return JSONResponse({"error": "Колонка не подключена"}, status_code=503)
 
@@ -1836,6 +1974,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         Route("/api/discover/install", api_discover_install, methods=["POST"]),
         Route("/api/theme", api_apply_theme, methods=["POST"]),
         Route("/api/paint", api_paint, methods=["POST"]),
+        Route("/api/scoreboard", api_scoreboard, methods=["POST"]),
+        Route("/api/alert", api_alert, methods=["POST"]),
         Route("/api/clock", api_clock, methods=["POST"]),
         Route("/api/weather", api_weather_scene, methods=["POST"]),
         Route("/api/text", api_text, methods=["POST"]),
@@ -1856,6 +1996,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
     return Starlette(
         routes=routes,
         lifespan=lifespan,
+        middleware=[Middleware(_HostGuardMiddleware)],
         exception_handlers={BleakError: _handle_bleak_error},
     )
 

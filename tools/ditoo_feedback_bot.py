@@ -419,6 +419,7 @@ def _handle_message(msg: dict[str, Any]) -> None:
         for s in (subs.values() if isinstance(subs, dict) else []):
             if _send(int(s["chat_id"]), body, reply_markup=MENU_KB).get("ok"):
                 count += 1
+            time.sleep(0.05)
         _send(chat_id, f"Разослано: {count} чел.")
         return
 

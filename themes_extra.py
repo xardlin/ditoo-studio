@@ -44,149 +44,6 @@ class _Cv:
         return bytes(out)
 
 
-def render_fox() -> list[tuple[bytes, int]]:
-    art = [
-        "..oo......oo..",
-        "..opoo..oopo..",
-        "..oooooooooo..",
-        ".oooooooooooo.",
-        ".oowoowwoowoo.",
-        ".ooowoooooowo.",
-        ".wwowwkkoowww.",
-        "..wwwwwwwwww..",
-        "...wwwoowww...",
-        "...oooooooo...",
-        "..oowwwwwwoo.o",
-        "..oooooooooo.w",
-        "...oo....oo...",
-    ]
-    pal = {"o": (245, 128, 42), "p": (255, 175, 195), "w": (255, 244, 228), "k": (28, 20, 28)}
-    frames = []
-    for f in range(8):
-        cv = _Cv((18, 30, 32))
-        cv.rect(0, 14, 16, 2, (36, 72, 48))
-        wag = 1 if (f % 4) in (1, 2) else 0
-        cv.sprite(art, pal, 1, 1)
-        if f == 4:
-            cv.rect(4, 5, 2, 1, (245, 128, 42))
-            cv.rect(10, 5, 2, 1, (245, 128, 42))
-        cv.set(14 - wag, 11, (255, 140, 52))
-        cv.set(14 - wag, 10, (255, 244, 228))
-        frames.append((cv.to_bytes(), 260))
-    return frames
-
-
-def render_bunny() -> list[tuple[bytes, int]]:
-    art = [
-        "...ww....ww...",
-        "...wpw..wpw...",
-        "...wpw..wpw...",
-        "...ww....ww...",
-        "..wwwwwwwwww..",
-        ".wwwwwwwwwwww.",
-        ".wwkwwwwwwkww.",
-        ".wpwwppppwwpw.",
-        "..wwwwwwwwww..",
-        "...wwwwwwww...",
-        "..wwwwwwwwww..",
-        "...ww....ww...",
-    ]
-    pal = {"w": (252, 244, 250), "p": (255, 150, 195), "k": (35, 25, 40)}
-    frames = []
-    for f in range(8):
-        cv = _Cv((34, 22, 54))
-        hop = -1 if f in (2, 3) else 0
-        cv.rect(0, 14, 16, 2, (62, 128, 92))
-        cv.sprite(art, pal, 1, 2 + hop)
-        if f in (5, 6):
-            cv.set(1, 2, (255, 220, 120))
-            cv.set(14, 4, (255, 150, 200))
-        frames.append((cv.to_bytes(), 210))
-    return frames
-
-
-def render_corgi() -> list[tuple[bytes, int]]:
-    art = [
-        "..tt......tt..",
-        ".tptt....tppt.",
-        ".ttttwwwwtttt.",
-        ".tttwwkwwwttt.",
-        ".tktwwwwwwtkt.",
-        ".tttwwkkwwttt.",
-        "..wwpwwwwpww..",
-        "..twwwwwwwwt..",
-        "..tttwwwwttt..",
-        "..tt.tt.tt.t..",
-    ]
-    pal = {"t": (235, 155, 72), "w": (255, 248, 238), "p": (255, 140, 170), "k": (30, 22, 24)}
-    frames = []
-    for f in range(8):
-        cv = _Cv((26, 42, 68))
-        cv.rect(0, 13, 16, 3, (68, 152, 92))
-        bob = 1 if f % 2 == 0 else 0
-        cv.sprite(art, pal, 1, 3 + bob)
-        # Panting tongue
-        if f % 4 in (1, 2):
-            cv.set(7, 9 + bob, (255, 105, 145))
-            cv.set(8, 9 + bob, (255, 105, 145))
-        frames.append((cv.to_bytes(), 220))
-    return frames
-
-
-def render_butterfly() -> list[tuple[bytes, int]]:
-    frames = []
-    for f in range(8):
-        cv = _Cv()
-        for y in range(16):
-            cv.rect(0, y, 16, 1, _lerp((28, 18, 56), (62, 34, 92), y / 15))
-        flap = abs(math.sin(f / 8 * math.tau))
-        span = 2 + int(flap * 4)
-        dy = -1 if f in (2, 3, 4) else 0
-        c1 = (255, 120, 200)
-        c2 = (130, 235, 255)
-        for s in (-1, 1):
-            for dx in range(1, span + 1):
-                col = _lerp(c1, c2, dx / max(1, span))
-                cv.set(7 + s * dx + (1 if s > 0 else 0), 6 + dy, col)
-                cv.set(7 + s * dx + (1 if s > 0 else 0), 7 + dy, col)
-                if dx < span:
-                    cv.set(7 + s * dx + (1 if s > 0 else 0), 8 + dy, c2)
-                    cv.set(7 + s * dx + (1 if s > 0 else 0), 9 + dy, c1)
-        cv.rect(7, 5 + dy, 2, 6, (245, 235, 255))
-        cv.set(6, 4 + dy, (255, 225, 140))
-        cv.set(9, 4 + dy, (255, 225, 140))
-        frames.append((cv.to_bytes(), 140))
-    return frames
-
-
-def render_frog() -> list[tuple[bytes, int]]:
-    art = [
-        "...gg....gg...",
-        "..gwwg..gwwg..",
-        "..gwkg..gwkg..",
-        ".gggggggggggg.",
-        ".gppggggggppg.",
-        "..gggkkkkggg..",
-        "...gggggggg...",
-        "..gglyyyylgg..",
-        "..ggyyyyyygg..",
-        "...gg....gg...",
-    ]
-    pal = {"g": (78, 196, 98), "w": (245, 252, 240), "k": (25, 32, 28), "p": (255, 138, 175), "l": (165, 232, 135), "y": (235, 242, 178)}
-    frames = []
-    for f in range(8):
-        cv = _Cv((16, 48, 66))
-        cv.rect(0, 12, 16, 4, (32, 128, 152))
-        cv.rect(1, 12, 14, 2, (48, 158, 72))
-        hop = -1 if f in (3, 4) else 0
-        cv.sprite(art, pal, 1, 3 + hop)
-        if f in (5, 6):
-            cv.set(1, 2, (255, 140, 190))
-            cv.set(13, 1, (255, 225, 110))
-        frames.append((cv.to_bytes(), 230))
-    return frames
-
-
 def render_candle() -> list[tuple[bytes, int]]:
     frames = []
     for f in range(10):
@@ -216,30 +73,6 @@ def render_candle() -> list[tuple[bytes, int]]:
         ex = 7 + (1 if f % 3 == 0 else -1)
         cv.set(ex, max(0, ey), (255, 220, 120))
         frames.append((cv.to_bytes(), 125))
-    return frames
-
-
-def render_boba() -> list[tuple[bytes, int]]:
-    frames = []
-    for f in range(8):
-        cv = _Cv((36, 20, 42))
-        # Straw
-        cv.rect(8, 1, 2, 5, (255, 120, 185))
-        # Cup lid & body
-        cv.rect(3, 4, 10, 2, (245, 238, 248))
-        cv.rect(4, 6, 8, 8, (238, 195, 155))
-        cv.rect(5, 6, 1, 7, (255, 225, 195))
-        cv.rect(5, 14, 6, 1, (220, 175, 135))
-        # Cute cheeks & eyes on cup
-        cv.set(6, 9, (45, 28, 30))
-        cv.set(9, 9, (45, 28, 30))
-        cv.set(5, 10, (255, 130, 165))
-        cv.set(10, 10, (255, 130, 165))
-        # Animated tapioca pearls
-        bob = 1 if f % 4 in (1, 2) else 0
-        for px, py in [(5, 13), (7, 12 + bob), (9, 13), (10, 12), (6, 13 - bob)]:
-            cv.set(px, py, (58, 32, 24))
-        frames.append((cv.to_bytes(), 260))
     return frames
 
 
@@ -307,34 +140,6 @@ def render_aurora() -> list[tuple[bytes, int]]:
             h = 13 + (1 if x % 3 == 0 else 0)
             cv.rect(x, h, 1, 16 - h, (6, 16, 22))
         frames.append((cv.to_bytes(), 180))
-    return frames
-
-
-def render_galaxy() -> list[tuple[bytes, int]]:
-    stars = [(1, 1), (13, 2), (2, 12), (14, 13), (6, 1), (10, 14), (14, 6)]
-    frames = []
-    for f in range(10):
-        cv = _Cv((8, 6, 22))
-        for i, (sx, sy) in enumerate(stars):
-            tw = 0.4 + 0.6 * ((math.sin(f * 0.7 + i) + 1) / 2)
-            cv.set(sx, sy, (_clamp(255 * tw), _clamp(245 * tw), _clamp(220 * tw)))
-        # Back ring
-        for dx in range(-6, 7):
-            rx, ry = 8 + dx, 8 - dx // 3
-            if abs(dx) >= 3:
-                cv.set(rx, ry, (235, 195, 135))
-        # Planet Saturn
-        for y in range(4, 12):
-            for x in range(4, 12):
-                d = math.hypot(x - 7.5, y - 7.5)
-                if d <= 3.6:
-                    band = _lerp((235, 175, 105), (195, 115, 145), ((y + f // 3) % 4) / 3)
-                    cv.set(x, y, band)
-        # Front ring
-        for dx in range(-5, 6):
-            rx, ry = 8 + dx, 8 - dx // 3 + (1 if abs(dx) < 3 else 0)
-            cv.set(rx, ry, (255, 225, 165) if (dx + f) % 2 == 0 else (210, 160, 120))
-        frames.append((cv.to_bytes(), 220))
     return frames
 
 
@@ -419,18 +224,20 @@ def render_vinyl() -> list[tuple[bytes, int]]:
     return frames
 
 
+_PACK_PLACEHOLDER: Callable[[], list[tuple[bytes, int]]] = lambda: [(bytes(768), 200)]
+
 EXTRA_THEMES: dict[str, tuple[str, str, str, Callable[[], list[tuple[bytes, int]]]]] = {
-    "fox": ("Лисичка", "🦊", "cute", render_fox),
-    "bunny": ("Зайка", "🐰", "cute", render_bunny),
-    "corgi": ("Корги", "🐶", "cute", render_corgi),
-    "butterfly": ("Бабочка", "🦋", "cute", render_butterfly),
-    "frog": ("Лягушонок", "🐸", "cute", render_frog),
+    "fox": ("Лисичка", "🦊", "cute", _PACK_PLACEHOLDER),
+    "bunny": ("Зайка", "🐰", "cute", _PACK_PLACEHOLDER),
+    "corgi": ("Корги", "🐶", "cute", _PACK_PLACEHOLDER),
+    "butterfly": ("Бабочка", "🦋", "cute", _PACK_PLACEHOLDER),
+    "frog": ("Лягушонок", "🐸", "cute", _PACK_PLACEHOLDER),
     "candle": ("Свеча", "🕯️", "cozy", render_candle),
-    "boba": ("Бабл-ти", "🧋", "cozy", render_boba),
+    "boba": ("Бабл-ти", "🧋", "cozy", _PACK_PLACEHOLDER),
     "garland": ("Гирлянда", "✨", "cozy", render_garland),
     "lava": ("Лава-лампа", "🫧", "cozy", render_lava),
     "aurora": ("Сияние", "🌌", "nature", render_aurora),
-    "galaxy": ("Сатурн", "🪐", "nature", render_galaxy),
+    "galaxy": ("Сатурн", "🪐", "nature", _PACK_PLACEHOLDER),
     "synthwave": ("Синтвейв", "🌆", "retro", render_synthwave),
     "arcade": ("Пакман", "👾", "retro", render_arcade),
     "vinyl": ("Винил", "💿", "retro", render_vinyl),

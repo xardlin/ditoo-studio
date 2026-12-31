@@ -68,9 +68,31 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _prune_versions(root: Path, keep_versions: set[str]) -> None:
+    vdir = root / "versions"
+    if not vdir.exists():
+        return
+    for child in vdir.iterdir():
+        if not child.is_dir():
+            continue
+        if child.name in keep_versions:
+            continue
+        try:
+            shutil.rmtree(child, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def write_json_atomic(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.parent / f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -105,20 +127,36 @@ def load_active(root: Path = STATE_ROOT, app_root: Path = APP_ROOT) -> dict[str,
     ver_file = app_root / "VERSION"
     bundled_ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else "1.0.0"
     init_manifest = read_json(app_root / "state" / "initial-manifest.json", {})
-    bundled_seq = int(init_manifest.get("release_sequence", 0) or 0) if isinstance(init_manifest, dict) else 0
+    bundled_seq = _safe_int(init_manifest.get("release_sequence"), 0) if isinstance(init_manifest, dict) else 0
     active = read_json(root / "state" / "active.json", {})
     if isinstance(active, dict) and active.get("version"):
         act_ver = str(active["version"])
         use_root = bool(active.get("use_root", False))
         act_ok = use_root or ((root / "versions" / act_ver / "server.py").exists())
-        if act_ok and _parse_ver(act_ver) >= _parse_ver(bundled_ver):
-            act_seq = int(active.get("release_sequence", 0) or 0)
-            persisted_max = int(active.get("max_seen_sequence", act_seq) or act_seq)
+        act_seq = _safe_int(active.get("release_sequence"), 0)
+        persisted_max = _safe_int(active.get("max_seen_sequence"), act_seq)
+        blocked_bundled = str(active.get("blocked_bundled_version") or "").strip()
+        if act_ok and blocked_bundled and blocked_bundled == bundled_ver:
             active["max_seen_sequence"] = max(bundled_seq, act_seq, persisted_max)
             return active
-        if act_ok and not use_root:
-            act_seq = int(active.get("release_sequence", 0) or 0)
-            persisted_max = int(active.get("max_seen_sequence", act_seq) or act_seq)
+        if act_ok and _parse_ver(act_ver) >= _parse_ver(bundled_ver):
+            active["max_seen_sequence"] = max(bundled_seq, act_seq, persisted_max)
+            if blocked_bundled and _parse_ver(bundled_ver) > _parse_ver(blocked_bundled):
+                active["blocked_bundled_version"] = ""
+            return active
+        if act_ok:
+            if use_root:
+                # Setup overwrote app_root binaries; do not advertise the old version as rollback-able.
+                return {
+                    "version": bundled_ver,
+                    "previous_version": "",
+                    "previous_use_root": False,
+                    "previous_release_sequence": 0,
+                    "release_sequence": max(bundled_seq, act_seq),
+                    "max_seen_sequence": max(bundled_seq, act_seq, persisted_max),
+                    "use_root": True,
+                    "blocked_bundled_version": "",
+                }
             return {
                 "version": bundled_ver,
                 "previous_version": act_ver,
@@ -127,13 +165,14 @@ def load_active(root: Path = STATE_ROOT, app_root: Path = APP_ROOT) -> dict[str,
                 "release_sequence": max(bundled_seq, act_seq),
                 "max_seen_sequence": max(bundled_seq, act_seq, persisted_max),
                 "use_root": True,
+                "blocked_bundled_version": "",
             }
     fallback_max = bundled_seq
     if isinstance(active, dict):
         fallback_max = max(
             fallback_max,
-            int(active.get("release_sequence", 0) or 0),
-            int(active.get("max_seen_sequence", 0) or 0),
+            _safe_int(active.get("release_sequence"), 0),
+            _safe_int(active.get("max_seen_sequence"), 0),
         )
     return {
         "version": bundled_ver,
@@ -142,6 +181,7 @@ def load_active(root: Path = STATE_ROOT, app_root: Path = APP_ROOT) -> dict[str,
         "release_sequence": bundled_seq,
         "max_seen_sequence": fallback_max,
         "use_root": True,
+        "blocked_bundled_version": "",
     }
 
 
@@ -188,8 +228,12 @@ def _download(url: str, dest: Path, max_bytes: int = 25 * 1024 * 1024, timeout: 
 def _fetch_latest_assets(repo: str = GITHUB_REPO) -> tuple[str, dict[str, str]]:
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(url, headers={"User-Agent": "ditoo-studio-updater/1.0", "Accept": "application/vnd.github+json"})
+    max_json_bytes = 2 * 1024 * 1024
     with _SAFE_OPENER.open(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        raw = resp.read(max_json_bytes + 1)
+    if len(raw) > max_json_bytes:
+        raise verify_release.VerificationError("Ответ GitHub API слишком большой")
+    data = json.loads(raw.decode("utf-8"))
     tag = str(data.get("tag_name") or "").lstrip("vV")
     assets: dict[str, str] = {}
     for a in data.get("assets") or []:
@@ -409,6 +453,7 @@ def activate_verified_bundle(
         "release_sequence": new_seq,
         "max_seen_sequence": max(max_seq, new_seq),
         "use_root": False,
+        "blocked_bundled_version": "",
         "updated_at": time.time(),
     }
 
@@ -418,6 +463,7 @@ def activate_verified_bundle(
         write_json_atomic(root / "state" / "active.json", new_active)
         write_json_atomic(root / "state" / "transaction.json", {"state": "committed", "to": new_ver, "ts": time.time()})
         write_json_atomic(root / "state" / "last_update.json", {"ok": True, "version": new_ver, "message": f"Установлено v{new_ver}", "ts": time.time()})
+        _prune_versions(root, {new_ver, cur_ver})
         return True, f"Установлено v{new_ver} ({deps_msg})"
 
     inst_id = uuid.uuid4().hex[:12]
@@ -433,6 +479,7 @@ def activate_verified_bundle(
         write_json_atomic(root / "state" / "active.json", new_active)
         write_json_atomic(root / "state" / "transaction.json", {"state": "committed", "to": new_ver, "ts": time.time()})
         write_json_atomic(root / "state" / "last_update.json", {"ok": True, "version": new_ver, "message": f"Обновлено до v{new_ver}!", "ts": time.time()})
+        _prune_versions(root, {new_ver, cur_ver})
         return True, f"Обновлено до v{new_ver}"
 
     # Auto-rollback on failed startup/healthcheck
@@ -451,6 +498,8 @@ def activate_verified_bundle(
             shutil.rmtree(failed_dir, ignore_errors=True)
         except OSError:
             pass
+    elif target_dir.exists() and target_dir != cur_dir:
+        shutil.rmtree(target_dir, ignore_errors=True)
     rb_id = uuid.uuid4().hex[:12]
     rb_ok = False
     try:
@@ -468,22 +517,36 @@ def activate_verified_bundle(
     return False, msg
 
 
-def rollback_previous(root: Path = STATE_ROOT) -> tuple[bool, str]:
-    active = load_active(root)
+def rollback_previous(root: Path = STATE_ROOT, app_root: Path = APP_ROOT) -> tuple[bool, str]:
+    active = load_active(root, app_root=app_root)
     prev = str(active.get("previous_version") or "")
     if not prev:
         return False, "Нет предыдущей версии для отката."
-    cur_seq = int(active.get("release_sequence", 0) or 0)
-    prev_seq = int(active.get("previous_release_sequence", 0) or 0)
-    max_seq = max(int(active.get("max_seen_sequence", cur_seq) or cur_seq), cur_seq)
+    prev_use_root = bool(active.get("previous_use_root", False))
+    prev_dir = app_root if prev_use_root else (root / "versions" / prev)
+    prev_server = prev_dir / "server.py"
+    if not prev_server.exists():
+        return False, f"Файлы предыдущей версии v{prev} не найдены."
+    if prev_use_root:
+        ver_file = app_root / "VERSION"
+        actual_root_ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else ""
+        if actual_root_ver and _parse_ver(actual_root_ver) != _parse_ver(prev):
+            return False, f"Файлы корневой версии v{prev} уже заменены на v{actual_root_ver}."
+    cur_ver = str(active.get("version", ""))
+    cur_use_root = bool(active.get("use_root", False))
+    cur_seq = _safe_int(active.get("release_sequence"), 0)
+    prev_seq = _safe_int(active.get("previous_release_sequence"), 0)
+    max_seq = max(_safe_int(active.get("max_seen_sequence"), cur_seq), cur_seq)
+    blocked_bundled = cur_ver if (cur_use_root and not prev_use_root) else str(active.get("blocked_bundled_version") or "")
     new_active = {
         "version": prev,
-        "previous_version": str(active.get("version", "")),
-        "previous_use_root": bool(active.get("use_root", False)),
+        "previous_version": cur_ver,
+        "previous_use_root": cur_use_root,
         "previous_release_sequence": cur_seq,
         "release_sequence": prev_seq,
         "max_seen_sequence": max_seq,
-        "use_root": bool(active.get("previous_use_root", False)),
+        "use_root": prev_use_root,
+        "blocked_bundled_version": blocked_bundled,
         "updated_at": time.time(),
     }
     write_json_atomic(root / "state" / "active.json", new_active)

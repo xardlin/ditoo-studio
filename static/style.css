@@ -270,7 +270,7 @@ input[type="color"] {
 }
 .update-notes { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: pre-line; }
 
-.tab-row { display: flex; flex-wrap: wrap; flex-wrap: balance; gap: 6px; margin-bottom: 12px; }
+.tab-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .tab-btn {
   padding: 5px 12px; border-radius: 999px; font-size: 12px; cursor: pointer;
   background: rgba(255,255,255,0.05); border: 1px solid var(--border); color: var(--muted);
@@ -585,6 +585,15 @@ dialog::backdrop {
 .ob-theme-btn:hover { border-color: var(--pink); transform: translateY(-1px); }
 .ob-theme-btn.active { border-color: var(--mint); box-shadow: 0 0 0 1px var(--mint); }
 .ob-theme-btn canvas { width: 52px; height: 52px; border-radius: 7px; background: #000; }
+
+.paint-frames-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+.paint-frame-btn {
+  position: relative; padding: 3px; border-radius: 8px; cursor: pointer;
+  background: rgba(14, 10, 24, 0.72); border: 1px solid var(--border); color: var(--text);
+  display: inline-flex; flex-direction: column; align-items: center; gap: 2px; font-size: 10px;
+}
+.paint-frame-btn.active { border-color: var(--pink); box-shadow: 0 0 0 1px var(--pink); }
+.paint-frame-btn canvas { width: 32px; height: 32px; border-radius: 4px; background: #000; image-rendering: pixelated; }
 
 @media (max-width: 900px) {
   .shell { padding: 16px 12px 42px; }

@@ -266,8 +266,8 @@ def _zip_dir(src_dir: Path, out_zip: Path, prefix: str = "") -> None:
 
 
 def build_all(version: str, seq: int, notes: str) -> None:
-    # 1. Build signed OTA zip + manifest + sig (dry_run=True so we don't upload yet)
-    out_dir = pub.build_release(version, seq, notes, dry_run=True)
+    # 1. Build signed OTA zip + manifest + sig (skip duplicate Portable.zip — packed below with bundled runtime)
+    out_dir = pub.build_release(version, seq, notes, dry_run=True, build_portable=False)
     manifest_path = out_dir / "release-manifest.json"
     sig_path = out_dir / "release-manifest.json.sig"
     upd_zip = out_dir / f"ditoo-studio-v{version}.zip"

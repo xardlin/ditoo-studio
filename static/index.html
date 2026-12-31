@@ -67,7 +67,12 @@
         </div>
 
         <hr />
-        <h2>Бегущая строка</h2>
+        <h2>Громкость и бегущая строка</h2>
+        <div class="slider-row">
+          <span>Громкость</span>
+          <input id="volumeRange" type="range" min="0" max="15" value="8" />
+          <span id="volumeVal" class="mono">8</span>
+        </div>
         <div class="input-row">
           <input id="marqueeText" type="text" maxlength="48" placeholder="Привет, солнышко! ♥" />
           <input id="marqueeColor" type="color" value="#ff99cc" title="Цвет текста" />
@@ -102,6 +107,13 @@
             <input id="npText" type="checkbox" checked />
             <span>Бегущий текст</span>
           </label>
+        </div>
+        <div class="np-controls" style="margin-top:6px">
+          <label class="toggle-row np-opt">
+            <input id="notifToggle" type="checkbox" />
+            <span>Уведомления Windows</span>
+          </label>
+          <span id="notifStatus" class="np-status">Выкл</span>
         </div>
       </div>
     </section>
@@ -290,24 +302,40 @@
 
     <section class="panel">
       <div class="sec-head">
-        <h2>🎨 Нарисовать своё 16×16</h2>
+        <h2>🎨 Нарисовать своё 16×16 <span id="paintFrameCounter" class="ver-badge">1 / 1</span></h2>
         <div class="input-row wrap">
           <input id="paintColor" type="color" value="#ff80bd" title="Цвет кисти" />
-          <button id="paintEraserBtn" class="btn btn-ghost">Ластик</button>
-          <button id="paintFillBtn" class="btn btn-ghost">Заливка</button>
-          <button id="paintClearBtn" class="btn btn-ghost">Очистить</button>
+          <button id="paintEraserBtn" type="button" class="btn btn-ghost">Ластик</button>
+          <button id="paintFillBtn" type="button" class="btn btn-ghost">Заливка</button>
+          <button id="paintClearBtn" type="button" class="btn btn-ghost">Очистить</button>
         </div>
       </div>
       <div class="paint-wrap">
         <canvas id="paintCanvas" width="256" height="256"></canvas>
         <div class="paint-side">
           <div id="paintPalette" class="palette-row"></div>
+          <div class="input-row wrap">
+            <button id="paintAddFrameBtn" type="button" class="btn btn-soft">+ Кадр</button>
+            <button id="paintDupFrameBtn" type="button" class="btn btn-soft">⧉ Копия</button>
+            <button id="paintDelFrameBtn" type="button" class="btn btn-ghost">🗑 Кадр</button>
+            <button id="paintPlayBtn" type="button" class="btn btn-soft">▶ Превью</button>
+          </div>
+          <div class="slider-row">
+            <label for="paintDelay">Кадр</label>
+            <input id="paintDelay" type="range" min="80" max="500" step="20" value="180" />
+            <span id="paintDelayVal" class="mono">180 мс</span>
+          </div>
+          <label class="toggle-row compact-toggle">
+            <input id="paintOnionToggle" type="checkbox" />
+            <span>Калька предыдущего кадра</span>
+          </label>
+          <div id="paintFramesStrip" class="paint-frames-strip"></div>
           <input id="paintName" type="text" maxlength="24" placeholder="Название рисунка" />
           <div class="input-row wrap">
-            <button id="paintSendBtn" class="btn btn-accent">Показать</button>
-            <button id="paintSaveBtn" class="btn btn-soft">💾 В коллекцию</button>
+            <button id="paintSendBtn" type="button" class="btn btn-accent">Показать</button>
+            <button id="paintSaveBtn" type="button" class="btn btn-soft">💾 В коллекцию</button>
           </div>
-          <small class="weather-badge">Рисуй мышкой или пальцем — можно сразу отправить на экран колонки или сохранить в плейлист.</small>
+          <small class="weather-badge">До 12 кадров — сохраняется как живая GIF в плейлист и слоты колонки.</small>
         </div>
       </div>
     </section>
@@ -398,6 +426,28 @@
             <button id="gameExitBtn" class="btn btn-ghost">Выход</button>
           </div>
         </div>
+        <div class="hw-box">
+          <h3>🏆 Табло счёта и быстрый алерт</h3>
+          <div class="input-row wrap">
+            <input id="scoreLeft" type="number" min="0" max="99" value="0" style="width:54px" aria-label="Счёт слева" />
+            <span>:</span>
+            <input id="scoreRight" type="number" min="0" max="99" value="0" style="width:54px" aria-label="Счёт справа" />
+            <button id="scoreSendBtn" type="button" class="btn btn-soft">Показать</button>
+            <button id="scoreResetBtn" type="button" class="btn btn-ghost">0:0</button>
+          </div>
+          <div class="input-row wrap" style="margin-top:6px">
+            <input id="alertTextInput" type="text" maxlength="48" placeholder="Чай готов!" aria-label="Текст оповещения" />
+            <select id="alertIconSel" class="hw-sel" aria-label="Иконка оповещения">
+              <option value="bell">🔔</option>
+              <option value="heart">💗</option>
+              <option value="star">⭐</option>
+              <option value="mail">✉️</option>
+              <option value="check">✅</option>
+              <option value="warn">⚠️</option>
+            </select>
+            <button id="alertSendBtn" type="button" class="btn btn-soft">Алерт</button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -465,7 +515,7 @@
       </form>
     </dialog>
 
-    <dialog id="onboardingDialog" class="studio-dialog ob-dialog" aria-labelledby="onboardingTitle">
+    <dialog id="onboardingDialog" class="studio-dialog ob-dialog" closedby="any" aria-labelledby="onboardingTitle">
       <div class="dialog-head">
         <div class="ob-head-title">
           <h2 id="onboardingTitle">Добро пожаловать в Ditoo Studio</h2>
@@ -504,6 +554,7 @@
 
     <footer id="toast" class="toast" role="status" aria-live="polite" hidden></footer>
   </main>
+  <script src="/static/painter.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

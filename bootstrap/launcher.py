@@ -111,7 +111,10 @@ def _run_server(open_browser: bool = True, preferred_port: int = 18787) -> int:
             log_dir.mkdir(parents=True, exist_ok=True)
             server_log = log_dir / "server.log"
             if server_log.exists() and server_log.stat().st_size > 2 * 1024 * 1024:
-                os.replace(server_log, log_dir / "server.log.old")
+                try:
+                    os.replace(server_log, log_dir / "server.log.old")
+                except OSError:
+                    pass
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             log_fh = server_log.open("ab")
             try:

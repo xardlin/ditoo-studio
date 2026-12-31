@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.parse
-import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+import net_guard
+
 WEATHER_CACHE_SEC = 900  # 15 min
+_WEATHER_HOSTS = frozenset({"geocoding-api.open-meteo.com", "api.open-meteo.com"})
+_GEO_CACHE_LOCK = threading.Lock()
+_GEO_CACHE: dict[str, tuple[float, float, str]] = {}
 
 
 @dataclass
@@ -58,6 +63,8 @@ class StudioSettings:
     now_playing_show_cover: bool = True
     now_playing_scroll_text: bool = True
     special_dates_enabled: bool = True
+    notifications_enabled: bool = False
+    volume: int = 8
 
 
 def _sanitize_favorites(raw_favs: object, limit: int = 200) -> list[str]:
@@ -94,10 +101,7 @@ def load_settings(path: Path) -> StudioSettings:
 
 
 def save_settings(path: Path, settings: StudioSettings) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    net_guard.atomic_write_json(path, asdict(settings), indent=2)
 
 
 def scheduled_brightness(settings: StudioSettings, hour: int | None = None) -> int:
@@ -133,19 +137,33 @@ def wmo_label(code: int) -> str:
 
 def fetch_weather_sync(city: str) -> WeatherData:
     city = (city or "Петрозаводск").strip()
+    city_key = city.lower()
     try:
-        geo_url = (
-            "https://geocoding-api.open-meteo.com/v1/search?"
-            + urllib.parse.urlencode({"name": city, "count": 1, "language": "ru", "format": "json"})
-        )
-        with urllib.request.urlopen(geo_url, timeout=6) as resp:
-            geo = json.loads(resp.read().decode("utf-8"))
-        results = geo.get("results") or []
-        if not results:
-            return WeatherData(city=city, description="Город не найден", updated_at=time.time(), ok=False)
-        lat = results[0]["latitude"]
-        lon = results[0]["longitude"]
-        resolved_name = results[0].get("name") or city
+        with _GEO_CACHE_LOCK:
+            geo_hit = _GEO_CACHE.get(city_key)
+        if geo_hit is not None:
+            lat, lon, resolved_name = geo_hit
+        else:
+            geo_url = (
+                "https://geocoding-api.open-meteo.com/v1/search?"
+                + urllib.parse.urlencode({"name": city, "count": 1, "language": "ru", "format": "json"})
+            )
+            geo = net_guard.fetch_public_json(
+                geo_url,
+                allowed_hosts=_WEATHER_HOSTS,
+                max_bytes=512 * 1024,
+                read_timeout=6.0,
+            )
+            results = (geo.get("results") or []) if isinstance(geo, dict) else []
+            if not results:
+                return WeatherData(city=city, description="Город не найден", updated_at=time.time(), ok=False)
+            lat = float(results[0]["latitude"])
+            lon = float(results[0]["longitude"])
+            resolved_name = str(results[0].get("name") or city)
+            with _GEO_CACHE_LOCK:
+                if len(_GEO_CACHE) >= 64:
+                    _GEO_CACHE.pop(next(iter(_GEO_CACHE)), None)
+                _GEO_CACHE[city_key] = (lat, lon, resolved_name)
 
         w_url = (
             "https://api.open-meteo.com/v1/forecast?"
@@ -153,9 +171,13 @@ def fetch_weather_sync(city: str) -> WeatherData:
                 {"latitude": lat, "longitude": lon, "current": "temperature_2m,weather_code", "timezone": "auto"}
             )
         )
-        with urllib.request.urlopen(w_url, timeout=6) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        cur = data.get("current") or {}
+        data = net_guard.fetch_public_json(
+            w_url,
+            allowed_hosts=_WEATHER_HOSTS,
+            max_bytes=512 * 1024,
+            read_timeout=6.0,
+        )
+        cur = (data.get("current") or {}) if isinstance(data, dict) else {}
         temp = float(cur["temperature_2m"])
         code = int(cur.get("weather_code", 0))
         return WeatherData(

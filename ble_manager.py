@@ -188,20 +188,34 @@ class DitooBleManager:
             log.warning("ACK timeout op=0x%02x seq=0x%04x", opcode, seq)
             return False
 
+    def _apply_write_mode(self, use_wwr: bool, max_wwr: int | None = None) -> None:
+        self._use_wwr = bool(use_wwr)
+        if self._use_wwr:
+            eff_max = int(max_wwr if max_wwr is not None else self._chunk_size)
+            self._chunk_size = min(max(20, eff_max), 480)
+        else:
+            self._chunk_size = 20
+        self.status.chunk_size = self._chunk_size
+
     async def _prime(self, client: BleakClient) -> bool:
         w_char = client.services.get_characteristic(protocol.WRITE_UUID)
         if w_char is None:
             raise BleakError("Characteristic 49535343-8841 not found")
         props = set(w_char.properties or [])
         self._can_write_resp = "write" in props
+        can_wwr = "write-without-response" in props
         max_wwr = int(getattr(w_char, "max_write_without_response_size", 20) or 20)
         self.status.mtu_size = int(getattr(client, "mtu_size", 0) or 0)
 
-        for try_wwr in ([True, False] if "write-without-response" in props else [False]):
-            self._use_wwr = try_wwr
+        modes: list[bool] = []
+        if can_wwr:
+            modes.append(True)
+        if self._can_write_resp or not modes:
+            modes.append(False)
+
+        for try_wwr in modes:
             # Keep 277-byte 0x8B/0x8C envelopes atomic when MTU allows (verified 3/3 on FW 306001, mtu=527).
-            self._chunk_size = min(max(20, max_wwr), 480) if try_wwr else 20
-            self.status.chunk_size = self._chunk_size
+            self._apply_write_mode(try_wwr, max_wwr)
             try:
                 ok = await self._send_locked(protocol.OP_GET_VOLUME, b"", timeout=3.0)
                 if ok:
@@ -388,11 +402,11 @@ class DitooBleManager:
                     if not ok and op == protocol.OP_ANIMATION and my_gen == self._upload_gen and self.connected:
                         if self._use_wwr and self._can_write_resp:
                             log.warning(
-                                "Retrying animation packet %d/%d after ACK failure (demoting WWR -> Write-With-Response)",
+                                "Retrying animation packet %d/%d after ACK failure (demoting WWR -> Write-With-Response, chunk=20)",
                                 idx + 1,
                                 len(cmds),
                             )
-                            self._use_wwr = False
+                            self._apply_write_mode(False)
                         else:
                             log.warning("Retrying animation packet %d/%d after ACK failure", idx + 1, len(cmds))
                         await asyncio.sleep(0.2)

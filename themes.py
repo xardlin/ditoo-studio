@@ -81,31 +81,6 @@ def _lerp(a: Rgb, b: Rgb, t: float) -> Rgb:
     return (int(a[0] + (b[0] - a[0]) * t), int(a[1] + (b[1] - a[1]) * t), int(a[2] + (b[2] - a[2]) * t))
 
 
-def render_sakura() -> list[tuple[bytes, int]]:
-    frames = []
-    petals = [(2, 1), (7, 3), (12, 0), (5, 7), (10, 9), (1, 11), (14, 5)]
-    for f in range(10):
-        cv = Canvas()
-        for y in range(SIZE):
-            c = _lerp((38, 14, 48), (110, 42, 84), y / 15)
-            cv.rect(0, y, 16, 1, c)
-        # Branch
-        for x, y in [(0, 4), (1, 4), (2, 3), (3, 3), (4, 3), (5, 2), (6, 2), (7, 1)]:
-            cv.set(x, y, (68, 34, 28))
-        # Blossoms on branch
-        for bx, by in [(1, 3), (2, 2), (4, 2), (5, 1), (6, 3), (3, 4), (8, 1)]:
-            cv.set(bx, by, (255, 170, 210))
-        cv.set(4, 1, (255, 220, 235))
-        cv.set(6, 1, (255, 130, 185))
-        # Falling petals
-        for i, (px, py) in enumerate(petals):
-            y = (py + f) % 16
-            x = (px + int(math.sin((f + i) * 0.9) * 1.4)) % 16
-            cv.set(x, y, (255, 195, 225) if i % 2 == 0 else (255, 145, 200))
-        frames.append((cv.to_bytes(), 220))
-    return frames
-
-
 def render_fireplace() -> list[tuple[bytes, int]]:
     frames = []
     for f in range(8):
@@ -133,111 +108,6 @@ def render_fireplace() -> list[tuple[bytes, int]]:
             sy = (9 - (f * 2 + s * 3) % 9)
             cv.set(sx, sy, (255, 210, 90))
         frames.append((cv.to_bytes(), 140))
-    return frames
-
-
-def render_cat() -> list[tuple[bytes, int]]:
-    art = [
-        "................",
-        "................",
-        "...bb......bb...",
-        "..bppb....bppb..",
-        "..bbbbbbbbbbbb..",
-        ".bbbbbbbbbbbbbb.",
-        ".bbwbbwbbwbbwbb.",
-        ".bbgbbgbbgbbgbb.",
-        ".bbbbbbppbbbbbb.",
-        "..bbbppbbppbbb..",
-        "...bbbbbbbbbb...",
-        "....bbbbbbbb..b.",
-        "...bbbbbbbbbb.b.",
-        "...bbbbbbbbbbb..",
-        "....bb....bb....",
-        "................",
-    ]
-    pal = {"b": (245, 222, 195), "p": (255, 145, 180), "w": (30, 30, 35), "g": (110, 220, 190)}
-    frames = []
-    for f in range(8):
-        cv = Canvas((26, 20, 42))
-        blink = f == 3
-        wag = 1 if (f % 4) in (1, 2) else 0
-        for y, row in enumerate(art):
-            for x, ch in enumerate(row):
-                if ch == ".":
-                    continue
-                if blink and y in (6, 7) and ch in ("w", "g"):
-                    cv.set(x, y, (45, 35, 50) if y == 7 else pal["b"])
-                elif y in (11, 12) and x == 14:
-                    cv.set(x - wag, y, pal["b"])
-                else:
-                    cv.set(x, y, pal[ch])
-        # Floating little heart on some frames
-        if f in (5, 6, 7):
-            hy = 1 - (f - 5)
-            for hx, dy in [(12, 0), (14, 0), (13, 1)]:
-                cv.set(hx, hy + dy + 1, (255, 95, 150))
-        frames.append((cv.to_bytes(), 300 if not blink else 180))
-    return frames
-
-
-def render_hearts() -> list[tuple[bytes, int]]:
-    heart = [
-        "..rr..rr..",
-        ".rrrrrrrr.",
-        "rrrrrrrrrr",
-        "rrrrrrrrrr",
-        ".rrrrrrrr.",
-        "..rrrrrr..",
-        "...rrrr...",
-        "....rr....",
-    ]
-    frames = []
-    for f in range(8):
-        cv = Canvas((28, 10, 24))
-        pulse = math.sin(f / 8 * math.tau)
-        dy = 0 if pulse < 0.3 else -1
-        col = _lerp((220, 45, 110), (255, 130, 185), (pulse + 1) / 2)
-        hi = (255, 220, 235)
-        for y, row in enumerate(heart):
-            for x, ch in enumerate(row):
-                if ch == "r":
-                    c = hi if (x in (2, 3) and y in (1, 2)) else col
-                    cv.set(x + 3, y + 4 + dy, c)
-        # Sparkles
-        for sx, sy, phase in [(1, 2, 0), (14, 3, 2), (2, 13, 4), (13, 12, 6)]:
-            if (f + phase) % 8 in (0, 1, 2):
-                cv.set(sx, sy, (255, 220, 160))
-        frames.append((cv.to_bytes(), 160))
-    return frames
-
-
-def render_starry() -> list[tuple[bytes, int]]:
-    stars = [(2, 2), (5, 5), (10, 2), (14, 4), (1, 8), (8, 7), (13, 9), (4, 11)]
-    frames = []
-    for f in range(10):
-        cv = Canvas()
-        for y in range(SIZE):
-            cv.rect(0, y, 16, 1, _lerp((6, 10, 32), (22, 24, 64), y / 15))
-        # Crescent moon
-        for mx, my in [(11, 2), (12, 2), (10, 3), (10, 4), (11, 5), (12, 5), (11, 3), (11, 4)]:
-            cv.set(mx, my, (255, 242, 185))
-        cv.set(12, 3, (12, 15, 42))
-        cv.set(12, 4, (12, 15, 42))
-        # Hills
-        for x in range(16):
-            h = 13 + int(math.sin(x * 0.45) * 1.4)
-            cv.rect(x, h, 1, 16 - h, (12, 28, 36))
-        # Twinkling stars
-        for i, (sx, sy) in enumerate(stars):
-            tw = (math.sin((f + i * 1.7) * 0.9) + 1) / 2
-            cv.set(sx, sy, _lerp((60, 70, 120), (255, 250, 220), tw))
-        # Shooting star on frames 2..5
-        if 2 <= f <= 5:
-            sx = 1 + (f - 2) * 3
-            sy = 1 + (f - 2) * 2
-            cv.set(sx, sy, (255, 255, 255))
-            cv.set(sx - 1, sy - 1, (160, 190, 255))
-        frames.append((cv.to_bytes(), 260))
     return frames
 
 
@@ -352,28 +222,6 @@ def render_snow() -> list[tuple[bytes, int]]:
     return frames
 
 
-def render_sunset() -> list[tuple[bytes, int]]:
-    frames = []
-    for f in range(8):
-        cv = Canvas()
-        for y in range(10):
-            t = y / 9
-            c = _lerp((72, 28, 98), (255, 128, 86), t)
-            cv.rect(0, y, 16, 1, c)
-        # Glowing sun
-        for y in range(4, 10):
-            for x in range(4, 12):
-                if (x - 7.5) ** 2 + (y - 9.0) ** 2 <= 13:
-                    cv.set(x, y, _lerp((255, 235, 120), (255, 150, 70), (y - 4) / 6))
-        # Sea & shimmering path
-        for y in range(10, 16):
-            cv.rect(0, y, 16, 1, _lerp((98, 42, 110), (22, 18, 62), (y - 10) / 5))
-            w = 3 + ((y + f) % 3)
-            cv.rect(8 - w // 2, y, w, 1, _lerp((255, 200, 120), (255, 110, 130), (y - 10) / 5))
-        frames.append((cv.to_bytes(), 260))
-    return frames
-
-
 def render_clock_frame(
     style: str = "pastel",
     temp_c: float | None = None,
@@ -458,15 +306,130 @@ def render_weather_scene(weather_code: int, hour: int | None = None) -> list[tup
     return _GITHUB_THEMES["hd_clear_night" if is_night else "hd_clear_day"][3]()
 
 
+_PACK_PLACEHOLDER: Callable[[], list[tuple[bytes, int]]] = lambda: [(bytes(768), 200)]
+
+_ALERT_ICONS: dict[str, list[str]] = {
+    "bell": [
+        "...yy...",
+        "..yyyy..",
+        "..yyyy..",
+        ".yyyyyy.",
+        ".yyyyyy.",
+        "yyyyyyyy",
+        "...yy...",
+        "........",
+    ],
+    "heart": [
+        ".rr..rr.",
+        "rrrrrrrr",
+        "rrrrrrrr",
+        ".rrrrrr.",
+        "..rrrr..",
+        "...rr...",
+        "........",
+        "........",
+    ],
+    "mail": [
+        "wwwwwwww",
+        "w.w..w.w",
+        "w..ww..w",
+        "w......w",
+        "w......w",
+        "wwwwwwww",
+        "........",
+        "........",
+    ],
+    "star": [
+        "...yy...",
+        "...yy...",
+        "yyyyyyyy",
+        ".yyyyyy.",
+        "..yyyy..",
+        ".yy..yy.",
+        "yy....yy",
+        "........",
+    ],
+    "warn": [
+        "...yy...",
+        "..yyyy..",
+        "..y..y..",
+        ".yy..yy.",
+        ".yyyyyy.",
+        "yyy..yyy",
+        "yyyyyyyy",
+        "........",
+    ],
+    "check": [
+        ".......g",
+        "......gg",
+        "g....gg.",
+        "gg..gg..",
+        ".gggg...",
+        "..gg....",
+        "........",
+        "........",
+    ],
+}
+
+
+def render_scoreboard_frame(left: int, right: int, left_color: Rgb = (255, 110, 175), right_color: Rgb = (95, 225, 255)) -> bytes:
+    """Render a crisp 16x16 two-team scoreboard (0..99 each)."""
+    cv = Canvas((12, 8, 22))
+    lv = max(0, min(99, int(left)))
+    rv = max(0, min(99, int(right)))
+    ltxt = f"{lv:02d}" if lv >= 10 else str(lv)
+    rtxt = f"{rv:02d}" if rv >= 10 else str(rv)
+    # Team header bars
+    cv.rect(0, 0, 7, 2, left_color)
+    cv.rect(9, 0, 7, 2, right_color)
+    # Divider colon
+    cv.set(7, 7, (190, 180, 210))
+    cv.set(8, 10, (190, 180, 210))
+    if len(ltxt) == 1:
+        cv.text(ltxt, 2, 6, left_color)
+    else:
+        cv.text(ltxt, 0, 6, left_color, gap=1)
+    if len(rtxt) == 1:
+        cv.text(rtxt, 11, 6, right_color)
+    else:
+        cv.text(rtxt, 9, 6, right_color, gap=1)
+    return cv.to_bytes()
+
+
+def render_alert_frames(text: str, icon: str = "bell", color: Rgb = (255, 190, 225)) -> list[tuple[bytes, int]]:
+    """Render an attention icon frame followed by scrolling Cyrillic/ASCII alert text."""
+    from weather_text import render_scrolling_text
+
+    cv = Canvas((14, 10, 24))
+    art = _ALERT_ICONS.get((icon or "bell").strip().lower(), _ALERT_ICONS["bell"])
+    pal = {
+        "y": (255, 220, 90),
+        "r": (255, 95, 150),
+        "w": (245, 242, 255),
+        "g": (110, 235, 165),
+    }
+    for y, row in enumerate(art):
+        for x, ch in enumerate(row):
+            if ch in pal:
+                cv.set(4 + x, 4 + y, pal[ch])
+    icon_frame = cv.to_bytes()
+    frames: list[tuple[bytes, int]] = [(icon_frame, 700), (Canvas((14, 10, 24)).to_bytes(), 120), (icon_frame, 700)]
+    clean = (text or "").strip()[:48]
+    if clean:
+        txt_frames = render_scrolling_text(clean, color=color, bg=(14, 10, 24), speed_ms=90, max_frames=14)
+        frames.extend(txt_frames)
+    return frames
+
+
 THEMES: dict[str, tuple[str, str, Callable[[], list[tuple[bytes, int]]]]] = {
-    "sakura": ("Сакура", "🌸", render_sakura),
-    "cat": ("Котик", "🐱", render_cat),
+    "sakura": ("Сакура", "🌸", _PACK_PLACEHOLDER),
+    "cat": ("Котик", "🐱", _PACK_PLACEHOLDER),
     "fireplace": ("Камин", "🔥", render_fireplace),
-    "hearts": ("Сердечко", "💗", render_hearts),
-    "starry": ("Звёздная ночь", "🌙", render_starry),
+    "hearts": ("Сердечко", "💗", _PACK_PLACEHOLDER),
+    "starry": ("Звёздная ночь", "🌙", _PACK_PLACEHOLDER),
     "coffee": ("Утренний кофе", "☕", render_coffee),
     "aquarium": ("Аквариум", "🐠", render_aquarium),
-    "sunset": ("Закат", "🌅", render_sunset),
+    "sunset": ("Закат", "🌅", _PACK_PLACEHOLDER),
     "rain": ("Дождь", "🌧️", render_rain),
     "snow": ("Снегопад", "❄️", render_snow),
 }

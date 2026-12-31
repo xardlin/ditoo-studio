@@ -7,6 +7,8 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 
+import net_guard
+
 TIME_SLOTS = ("morning", "day", "evening", "night")
 SCENE_MODES = ("clock", "weather", "theme", "favorites_mix", "theme_mix", "off")
 
@@ -194,10 +196,7 @@ class SpecialDatesStore:
             self._items = []
 
     def _save(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._items, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        net_guard.atomic_write_json(self.path, self._items, indent=2)
 
     def list_all(self) -> list[dict]:
         combined = [dict(x) for x in BUILTIN_DATES] + [dict(x) for x in self._items]

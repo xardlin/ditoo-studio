@@ -141,7 +141,9 @@ def parse_response_stream(buffer: bytes) -> tuple[list[DeviceResponse], bytes]:
                         data=bytes(frame[6:-3]),
                     )
                 )
-        offset += size
+                offset += size
+                continue
+        offset += 1
     return responses, bytes(buffer[offset:])
 
 

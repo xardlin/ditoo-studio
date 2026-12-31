@@ -13,10 +13,12 @@ from pathlib import Path
 
 from PIL import Image, ImageEnhance, ImageOps, ImageSequence
 
+import net_guard
 import protocol
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_FRAMES = 20
+MAX_SOURCE_FRAMES = 600
 MAX_BLE_ANIM_BYTES = 14_000
 MAX_TOTAL_PIXELS = 4096 * 4096
 ALLOWED_EXTS = {".gif", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -220,52 +222,59 @@ def convert_upload_to_frames(
     use_dither = bool(dither)
 
     try:
-        img = Image.open(BytesIO(raw))
-        img.verify()
-        img = Image.open(BytesIO(raw))
+        with Image.open(BytesIO(raw)) as probe:
+            probe.verify()
+        with Image.open(BytesIO(raw)) as img:
+            frames: list[tuple[bytes, int]] = []
+            if getattr(img, "is_animated", False):
+                n_total = int(getattr(img, "n_frames", 0) or 0)
+                if n_total > MAX_SOURCE_FRAMES:
+                    raise ValueError(f"Слишком много кадров в анимации (макс. {MAX_SOURCE_FRAMES})")
+                if n_total > 0:
+                    target_set = set(_even_sample_indices(n_total, MAX_FRAMES))
+                    sampled: list[tuple[Image.Image, int]] = []
+                    # Convert every frame sequentially so Pillow applies GIF disposal/compositing in order.
+                    # Accumulate durations of skipped frames into the preceding kept frame to preserve timing.
+                    for idx, fr in enumerate(ImageSequence.Iterator(img)):
+                        if idx >= MAX_SOURCE_FRAMES:
+                            break
+                        rgba = fr.convert("RGBA")
+                        raw_dur = max(10, min(5000, int(fr.info.get("duration", 120) or 120)))
+                        if idx in target_set:
+                            sampled.append((rgba, raw_dur))
+                        elif sampled:
+                            prev_rgba, prev_dur = sampled[-1]
+                            sampled[-1] = (prev_rgba, prev_dur + raw_dur)
+                    sampled = [
+                        (rgba, _scale_duration_ms(max(40, min(5000, dur)), eff_speed))
+                        for rgba, dur in sampled
+                    ]
+                else:
+                    all_rgba: list[tuple[Image.Image, int]] = []
+                    for idx, fr in enumerate(ImageSequence.Iterator(img)):
+                        if idx >= MAX_SOURCE_FRAMES:
+                            break
+                        rgba = fr.convert("RGBA")
+                        raw_dur = max(10, min(5000, int(fr.info.get("duration", 120) or 120)))
+                        all_rgba.append((rgba, raw_dur))
+                    sampled = [
+                        (rgba, _scale_duration_ms(dur, eff_speed))
+                        for rgba, dur in _accumulate_sampled_frames(all_rgba, MAX_FRAMES)
+                    ]
+                union_box = _union_alpha_bbox([rgba for rgba, _ in sampled])
+                for rgba, dur in sampled:
+                    frames.append((_crop_bbox_to_16x16_rgb(rgba, union_box, bg=bg_rgb, fit=eff_fit, dither=use_dither), dur))
+            else:
+                img_t = ImageOps.exif_transpose(img)
+                rgba = img_t.convert("RGBA")
+                union_box = _union_alpha_bbox([rgba])
+                frames.append((_crop_bbox_to_16x16_rgb(rgba, union_box, bg=bg_rgb, fit=eff_fit, dither=use_dither), 1000))
     except Image.DecompressionBombError as exc:
         raise ValueError("Изображение слишком большого разрешения") from exc
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError("Не удалось прочитать изображение") from exc
-
-    frames: list[tuple[bytes, int]] = []
-    if getattr(img, "is_animated", False):
-        n_total = int(getattr(img, "n_frames", 0) or 0)
-        if n_total > 0:
-            target_set = set(_even_sample_indices(n_total, MAX_FRAMES))
-            sampled: list[tuple[Image.Image, int]] = []
-            # Convert every frame sequentially so Pillow applies GIF disposal/compositing in order.
-            # Accumulate durations of skipped frames into the preceding kept frame to preserve timing.
-            for idx, fr in enumerate(ImageSequence.Iterator(img)):
-                rgba = fr.convert("RGBA")
-                raw_dur = max(10, min(5000, int(fr.info.get("duration", 120) or 120)))
-                if idx in target_set:
-                    sampled.append((rgba, raw_dur))
-                elif sampled:
-                    prev_rgba, prev_dur = sampled[-1]
-                    sampled[-1] = (prev_rgba, prev_dur + raw_dur)
-            sampled = [
-                (rgba, _scale_duration_ms(max(40, min(5000, dur)), eff_speed))
-                for rgba, dur in sampled
-            ]
-        else:
-            all_rgba: list[tuple[Image.Image, int]] = []
-            for fr in ImageSequence.Iterator(img):
-                rgba = fr.convert("RGBA")
-                raw_dur = max(10, min(5000, int(fr.info.get("duration", 120) or 120)))
-                all_rgba.append((rgba, raw_dur))
-            sampled = [
-                (rgba, _scale_duration_ms(dur, eff_speed))
-                for rgba, dur in _accumulate_sampled_frames(all_rgba, MAX_FRAMES)
-            ]
-        union_box = _union_alpha_bbox([rgba for rgba, _ in sampled])
-        for rgba, dur in sampled:
-            frames.append((_crop_bbox_to_16x16_rgb(rgba, union_box, bg=bg_rgb, fit=eff_fit, dither=use_dither), dur))
-    else:
-        img = ImageOps.exif_transpose(img)
-        rgba = img.convert("RGBA")
-        union_box = _union_alpha_bbox([rgba])
-        frames.append((_crop_bbox_to_16x16_rgb(rgba, union_box, bg=bg_rgb, fit=eff_fit, dither=use_dither), 1000))
     return frames
 
 
@@ -495,7 +504,7 @@ class MediaLibrary:
                             pass
             item_id = uuid.uuid4().hex[:10]
             anim_path = self.items_dir / f"{item_id}.d16"
-            anim_path.write_bytes(anim_bytes)
+            preview_path = self.items_dir / f"{item_id}.preview.json"
             entry = {
                 "id": item_id,
                 "name": _safe_name(filename),
@@ -507,11 +516,16 @@ class MediaLibrary:
                 "thumb": preview[0],
                 "source_key": key,
             }
-            (self.items_dir / f"{item_id}.preview.json").write_text(
-                preview_json, encoding="utf-8"
-            )
-            self._items[item_id] = entry
-            self._save()
+            try:
+                net_guard.atomic_write_bytes(anim_path, anim_bytes)
+                net_guard.atomic_write_text(preview_path, preview_json)
+                self._items[item_id] = entry
+                self._save()
+            except Exception:
+                self._items.pop(item_id, None)
+                anim_path.unlink(missing_ok=True)
+                preview_path.unlink(missing_ok=True)
+                raise
             return dict(entry)
 
     def list(self) -> list[dict]:
