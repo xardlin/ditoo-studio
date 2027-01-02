@@ -22,6 +22,8 @@ MAX_SOURCE_FRAMES = 600
 MAX_BLE_ANIM_BYTES = 14_000
 MAX_TOTAL_PIXELS = 4096 * 4096
 ALLOWED_EXTS = {".gif", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+ALLOWED_FORMATS = ("GIF", "PNG", "JPEG", "WEBP", "BMP")
+MAX_SAMPLE_DIM = 128
 Image.MAX_IMAGE_PIXELS = MAX_TOTAL_PIXELS
 
 
@@ -184,6 +186,12 @@ def _union_alpha_bbox(images: list[Image.Image]) -> tuple[int, int, int, int] | 
     return (ux0, uy0, ux1, uy1)
 
 
+def _shrink_for_sampling(rgba: Image.Image, max_dim: int = MAX_SAMPLE_DIM) -> Image.Image:
+    if rgba.width > max_dim or rgba.height > max_dim:
+        rgba.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    return rgba
+
+
 def _accumulate_sampled_frames(items: list[tuple], target_n: int) -> list[tuple]:
     """Evenly sample items to target_n while summing skipped frame durations into kept frames."""
     total = len(items)
@@ -222,9 +230,13 @@ def convert_upload_to_frames(
     use_dither = bool(dither)
 
     try:
-        with Image.open(BytesIO(raw)) as probe:
+        with Image.open(BytesIO(raw), formats=ALLOWED_FORMATS) as probe:
+            if probe.width * probe.height > MAX_TOTAL_PIXELS:
+                raise ValueError("Изображение слишком большого разрешения")
             probe.verify()
-        with Image.open(BytesIO(raw)) as img:
+        with Image.open(BytesIO(raw), formats=ALLOWED_FORMATS) as img:
+            if img.width * img.height > MAX_TOTAL_PIXELS:
+                raise ValueError("Изображение слишком большого разрешения")
             frames: list[tuple[bytes, int]] = []
             if getattr(img, "is_animated", False):
                 n_total = int(getattr(img, "n_frames", 0) or 0)
@@ -241,7 +253,7 @@ def convert_upload_to_frames(
                         rgba = fr.convert("RGBA")
                         raw_dur = max(10, min(5000, int(fr.info.get("duration", 120) or 120)))
                         if idx in target_set:
-                            sampled.append((rgba, raw_dur))
+                            sampled.append((_shrink_for_sampling(rgba), raw_dur))
                         elif sampled:
                             prev_rgba, prev_dur = sampled[-1]
                             sampled[-1] = (prev_rgba, prev_dur + raw_dur)
@@ -256,7 +268,7 @@ def convert_upload_to_frames(
                             break
                         rgba = fr.convert("RGBA")
                         raw_dur = max(10, min(5000, int(fr.info.get("duration", 120) or 120)))
-                        all_rgba.append((rgba, raw_dur))
+                        all_rgba.append((_shrink_for_sampling(rgba), raw_dur))
                     sampled = [
                         (rgba, _scale_duration_ms(dur, eff_speed))
                         for rgba, dur in _accumulate_sampled_frames(all_rgba, MAX_FRAMES)
@@ -420,16 +432,10 @@ class MediaLibrary:
     ) -> dict:
         key = (source_key or "").strip()
         with self._lock:
-            existing: dict | None = None
-            if key:
+            if key and not replace:
                 for item in self._items.values():
-                    if item.get("source_key") == key:
-                        existing = item
-                        break
-                if existing is not None and not replace:
-                    if (self.items_dir / f"{existing['id']}.d16").exists():
-                        return dict(existing)
-                    existing = None
+                    if item.get("source_key") == key and (self.items_dir / f"{item['id']}.d16").exists():
+                        return dict(item)
         frames = convert_upload_to_frames(
             raw,
             filename,
@@ -443,10 +449,14 @@ class MediaLibrary:
         preview = [rgb_to_hex_list(rgb) for rgb, _ in used_frames]
         preview_json = json.dumps(preview, separators=(",", ":"))
         with self._lock:
-            if replace and key:
-                existing = next((it for it in self._items.values() if it.get("source_key") == key), None)
-            else:
-                existing = None
+            existing: dict | None = None
+            if key:
+                if replace:
+                    existing = next((it for it in self._items.values() if it.get("source_key") == key), None)
+                else:
+                    for it in self._items.values():
+                        if it.get("source_key") == key and (self.items_dir / f"{it['id']}.d16").exists():
+                            return dict(it)
             if replace and existing is not None:
                 eid = str(existing["id"])
                 anim_path = self.items_dir / f"{eid}.d16"
@@ -544,8 +554,10 @@ class MediaLibrary:
             path = self.items_dir / f"{item_id}.d16"
             return path.read_bytes() if path.exists() else None
 
-    def get_preview(self, item_id: str) -> list[list[str]]:
+    def get_preview(self, item_id: str) -> list[list[str]] | None:
         with self._lock:
+            if item_id not in self._items:
+                return None
             path = self.items_dir / f"{item_id}.preview.json"
             if not path.exists():
                 return []

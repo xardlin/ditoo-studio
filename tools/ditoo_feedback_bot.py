@@ -36,25 +36,33 @@ MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TICKETS = 500
 _TID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
-_TOKEN_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+/")
+_TOKEN_RE = re.compile(r"(/bot)\d+:[A-Za-z0-9_-]+")
 
 
-class _RedactFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            msg = record.getMessage()
-            if "/bot" in msg:
-                record.msg = _TOKEN_RE.sub("/bot<REDACTED>/", msg)
-                record.args = ()
-        except Exception:
-            pass
-        return True
+def _redact_text(text: str) -> str:
+    return _TOKEN_RE.sub(r"\1<REDACTED>", text) if "/bot" in text else text
+
+
+class _RedactingFormatter(logging.Formatter):
+    def __init__(self, base: logging.Formatter | None) -> None:
+        super().__init__()
+        self._base = base
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = self._base.format(record) if self._base is not None else super().format(record)
+        return _redact_text(text)
+
+
+def _install_redacting_formatters(logger: logging.Logger | None = None) -> None:
+    target = logger or logging.getLogger()
+    for handler in target.handlers:
+        if not isinstance(handler.formatter, _RedactingFormatter):
+            handler.setFormatter(_RedactingFormatter(handler.formatter))
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("ditoo.bot")
-logging.getLogger().addFilter(_RedactFilter())
-logging.getLogger("urllib3").addFilter(_RedactFilter())
+_install_redacting_formatters()
 
 _lock = threading.Lock()
 _stop = threading.Event()
@@ -259,6 +267,25 @@ def _forward_alert_to_owner(entry: dict[str, Any], orig_chat_id: int, orig_msg_i
         _tg("copyMessage", {"chat_id": OWNER_CHAT_ID, "from_chat_id": orig_chat_id, "message_id": orig_msg_id})
 
 
+def _new_ticket_id() -> str:
+    for _ in range(32):
+        tid = secrets.token_hex(3)
+        if not _ticket_path(tid).exists():
+            return tid
+    raise RuntimeError("Failed to generate unique ticket id")
+
+
+def _find_ticket_case_insensitive(tid: str) -> tuple[Path | None, dict[str, Any] | None]:
+    target = tid.lower()
+    if not TICKETS_DIR.exists():
+        return None, None
+    for p in sorted(TICKETS_DIR.glob("*.json")):
+        data = _load_json(p, None)
+        if isinstance(data, dict) and str(data.get("id", "")).lower() == target:
+            return p, data
+    return None, None
+
+
 def _create_ticket(msg: dict[str, Any], kind: str, text: str) -> None:
     chat_id = int(msg["chat"]["id"])
     msg_id = int(msg.get("message_id", 0))
@@ -278,7 +305,12 @@ def _create_ticket(msg: dict[str, Any], kind: str, text: str) -> None:
         file_id = doc.get("file_id")
         hint_name = doc.get("file_name") or "file.txt"
 
-    ticket_id = secrets.token_hex(3)
+    with _lock:
+        items = _load_tickets()
+        if msg_id and any(it.get("chat_id") == chat_id and it.get("message_id") == msg_id for it in items):
+            return
+        ticket_id = _new_ticket_id()
+
     saved_file = _download_tg_file(file_id, ticket_id, hint_name) if file_id else None
 
     entry = {
@@ -295,6 +327,8 @@ def _create_ticket(msg: dict[str, Any], kind: str, text: str) -> None:
     with _lock:
         items = _load_tickets()
         if msg_id and any(it.get("chat_id") == chat_id and it.get("message_id") == msg_id for it in items):
+            if saved_file:
+                (FILES_DIR / saved_file).unlink(missing_ok=True)
             return
         _save_ticket(entry)
 
@@ -326,23 +360,23 @@ def _handle_callback(cb: dict[str, Any]) -> None:
     author_chat = 0
     found = None
     with _lock:
-        tp = _ticket_path(tid)
-        cand = _load_json(tp, None)
-        if isinstance(cand, dict):
+        tp, cand = _find_ticket_case_insensitive(tid)
+        if tp is not None and isinstance(cand, dict):
             cand["status"] = new_status
             author_chat = int(cand.get("chat_id") or 0)
-            _save_ticket(cand)
+            _write_atomic(tp, json.dumps(cand, ensure_ascii=False, indent=2))
             found = cand
     if not found:
         _tg("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Заявка не найдена"})
         return
     label = "В работе 👀" if new_status == "in_progress" else "Готово ✅"
     _tg("answerCallbackQuery", {"callback_query_id": cb_id, "text": label})
+    canon_id = found["id"]
     if author_chat and author_chat != OWNER_CHAT_ID:
         if new_status == "in_progress":
-            _send(author_chat, f"👀 Заявка #{tid} взята в работу!")
+            _send(author_chat, f"👀 Заявка #{canon_id} взята в работу!")
         else:
-            _send(author_chat, f"✅ Заявка #{tid} исправлена/добавлена! Скоро прилетит обновление в программе ✨")
+            _send(author_chat, f"✅ Заявка #{canon_id} исправлена/добавлена! Скоро прилетит обновление в программе ✨")
     msg = cb.get("message") or {}
     if msg.get("chat", {}).get("id") and msg.get("message_id"):
         _tg("editMessageReplyMarkup", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"], "reply_markup": {"inline_keyboard": []}})
@@ -399,17 +433,19 @@ def _handle_message(msg: dict[str, Any]) -> None:
         tid = parts[1].lstrip("#").lower() if len(parts) > 1 else ""
         note = parts[2] if len(parts) > 2 else ""
         with _lock:
-            items = _load_tickets()
-            found = next((x for x in items if str(x.get("id", "")).lower() == tid), None)
-            if found:
+            tp, found = _find_ticket_case_insensitive(tid) if _TID_RE.fullmatch(tid) else (None, None)
+            if tp is not None and isinstance(found, dict):
                 found["status"] = "done"
-                _save_ticket(found)
+                if note:
+                    found["note"] = note
+                _write_atomic(tp, json.dumps(found, ensure_ascii=False, indent=2))
         if not found:
             _send(chat_id, f"Заявка #{tid} не найдена")
         else:
             _send(chat_id, f"✅ Закрыто #{found['id']}")
-            if int(found.get("chat_id") or 0) != OWNER_CHAT_ID:
-                _send(int(found["chat_id"]), f"✅ Заявка #{found['id']} готова!" + (f"\n{note}" if note else ""))
+            author_chat = int(found.get("chat_id") or 0)
+            if author_chat and author_chat != OWNER_CHAT_ID:
+                _send(author_chat, f"✅ Заявка #{found['id']} готова!" + (f"\n{note}" if note else ""))
         return
 
     if chat_id == OWNER_CHAT_ID and text.startswith("/announce "):
@@ -461,9 +497,52 @@ def _setup_bot_profile() -> None:
     )
 
 
+def _is_valid_message(msg: Any) -> bool:
+    if not isinstance(msg, dict) or not isinstance(msg.get("chat"), dict):
+        return False
+    cid = msg["chat"].get("id")
+    return isinstance(cid, int) and not isinstance(cid, bool)
+
+
+def _process_updates(updates: list[Any], offset: int) -> int:
+    for upd in updates:
+        if not isinstance(upd, dict) or "update_id" not in upd:
+            log.warning("Skipping malformed update: %s", type(upd).__name__)
+            continue
+        try:
+            next_offset = max(offset, int(upd["update_id"]) + 1)
+        except (TypeError, ValueError):
+            log.warning("Skipping update with invalid update_id")
+            continue
+        try:
+            if "callback_query" in upd:
+                cb = upd["callback_query"]
+                if isinstance(cb, dict):
+                    _handle_callback(cb)
+                else:
+                    log.warning("Skipping malformed callback_query")
+            elif "message" in upd:
+                msg = upd["message"]
+                if _is_valid_message(msg):
+                    _handle_message(msg)
+                else:
+                    log.warning("Skipping malformed message")
+        except Exception:
+            log.exception("Update handling error %s; halting offset advance", upd.get("update_id"))
+            break
+        try:
+            _write_atomic(OFFSET_FILE, str(next_offset))
+        except OSError:
+            log.exception("Failed to persist offset %s; halting batch", next_offset)
+            break
+        offset = next_offset
+    return offset
+
+
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("TG_BOT_TOKEN is not set")
+    _install_redacting_formatters()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     FILES_DIR.mkdir(parents=True, exist_ok=True)
     TICKETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -481,16 +560,11 @@ def main() -> None:
         if not res.get("ok"):
             time.sleep(3)
             continue
-        for upd in res.get("result") or []:
-            offset = max(offset, int(upd["update_id"]) + 1)
-            try:
-                if "callback_query" in upd:
-                    _handle_callback(upd["callback_query"])
-                elif "message" in upd:
-                    _handle_message(upd["message"])
-            except Exception:
-                log.exception("Update handling error")
-            _write_atomic(OFFSET_FILE, str(offset))
+        updates = res.get("result") or []
+        prev_offset = offset
+        offset = _process_updates(updates, offset)
+        if updates and offset == prev_offset:
+            time.sleep(3)
 
 
 if __name__ == "__main__":

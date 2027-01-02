@@ -52,12 +52,18 @@ class NotificationsMonitor:
     def available(self) -> bool:
         return WINRT_NOTIF_AVAILABLE and not self._init_failed
 
+    def reset_permission_cache(self) -> None:
+        if self._permission_state in ("denied", "unspecified"):
+            self._permission_state = "unknown"
+
     async def _ensure_listener(self) -> bool:
         if not self.available:
             self._permission_state = "unavailable"
             return False
         if self._permission_state == "allowed" and self._listener is not None:
             return True
+        if self._permission_state in ("denied", "unspecified"):
+            return False
         try:
             if self._listener is None:
                 self._listener = UserNotificationListener.current

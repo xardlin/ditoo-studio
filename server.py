@@ -130,6 +130,14 @@ class StudioController:
         self._alert_saved_mode: str = ""
         self._alert_saved_id: str = ""
         self._alert_saved_clock_style: str = ""
+        self._alert_saved_np: bool = False
+        self._alert_saved_mode_gen: int = 0
+        self._last_native_clock: tuple[int, tuple[int, int, int]] = (0, (255, 153, 204))
+        self._last_scoreboard_colors: tuple[tuple[int, int, int], tuple[int, int, int]] = (
+            (255, 110, 175),
+            (95, 225, 255),
+        )
+        self._last_custom_frames: dict[str, list[tuple[bytes, int]]] = {}
         self._updating: bool = False
         self._bg_task: asyncio.Task | None = None
         self._restore_task: asyncio.Task | None = None
@@ -459,6 +467,7 @@ class StudioController:
         self.current_delay_ms = max(40, int(item_meta.get("avg_ms") or 140))
         if not self.ble.connected:
             return False
+        prev_br = self._last_brightness
         await self._ensure_screen_awake()
         sent = await self.ble.send_animation(anim)
         if sent:
@@ -467,6 +476,8 @@ class StudioController:
             self.settings.active_mode = prev_mode
             self.settings.active_id = prev_id
             save_settings(self.settings_path, self.settings)
+            if (prev_mode == "off" or prev_br == 0) and self.ble.connected:
+                await self.apply_screen_off()
         return sent
 
     async def _advance_playlist(self, force: bool = False) -> bool:
@@ -529,7 +540,7 @@ class StudioController:
         return sent, used_favorites
 
     async def _apply_scene_slot(self, slot: str) -> None:
-        if self._np_active:
+        if self._np_active or self.settings.active_mode == "off":
             return
         if slot == "morning" and self.settings.special_dates_enabled:
             today_iso = date.today().isoformat()
@@ -583,8 +594,12 @@ class StudioController:
         duration_sec: int = 12,
     ) -> bool:
         """Show a temporary 16x16 alert icon + scrolling text and auto-restore afterwards."""
+        if not self.ble.connected or self.settings.active_mode == "off":
+            return False
         now = time.time()
         if self._alert_until <= now:
+            self._alert_saved_mode_gen = self._mode_gen
+            self._alert_saved_np = self._np_active
             if self._np_active:
                 self._alert_saved_mode = self._np_saved_mode
                 self._alert_saved_id = self._np_saved_id
@@ -603,8 +618,6 @@ class StudioController:
             anim_bytes = protocol.encode_animation_frames(used_frames)
         self.current_preview = [rgb_to_hex_list(rgb) for rgb, _ in used_frames[:16]]
         self.current_delay_ms = used_frames[0][1] if used_frames else 120
-        if not self.ble.connected or self.settings.active_mode == "off":
-            return False
         await self._ensure_screen_awake()
         return await self.ble.send_animation(anim_bytes)
 
@@ -612,8 +625,15 @@ class StudioController:
         saved_mode = self._alert_saved_mode
         saved_id = self._alert_saved_id
         saved_clock = self._alert_saved_clock_style
+        saved_np = self._alert_saved_np
+        saved_gen = self._alert_saved_mode_gen
         self._alert_until = 0.0
-        if not self.ble.connected or self.settings.active_mode == "off":
+        self._alert_saved_np = False
+        if not self.ble.connected or self.settings.active_mode == "off" or self._mode_gen != saved_gen:
+            return
+        if saved_np and self._np_active and self.settings.now_playing_enabled:
+            self._np_last_key = ""
+            await self._tick_now_playing()
             return
         await self._restore_saved_mode(saved_mode, saved_id, saved_clock)
 
@@ -660,6 +680,24 @@ class StudioController:
             except ValueError:
                 vj_idx = 0
             await self.ble.send_command(*protocol.build_vj(vj_idx))
+        elif saved_mode == "scoreboard":
+            try:
+                l_s, r_s = (saved_id or "0:0").split(":", 1)
+                left = max(0, min(99, int(l_s)))
+                right = max(0, min(99, int(r_s)))
+            except (TypeError, ValueError):
+                return
+            lcol, rcol = self._last_scoreboard_colors
+            frame = themes.render_scoreboard_frame(left, right, lcol, rcol)
+            await self._push_frames([(frame, 1000)])
+        elif saved_mode == "native_clock":
+            idx, col = self._last_native_clock
+            await self._ensure_screen_awake()
+            await self.ble.send_command(*protocol.build_clock(idx, col, True, True, True, True))
+        elif saved_mode in ("text", "paint"):
+            snap = self._last_custom_frames.get(saved_mode)
+            if snap:
+                await self._push_frames(snap)
 
     async def _restore_saved_after_np(self) -> None:
         saved_mode = self._np_saved_mode
@@ -677,7 +715,15 @@ class StudioController:
             return
         if self.settings.active_mode == "off":
             return
+        mode_gen = self._mode_gen
         track = await self.now_playing.poll()
+        if (
+            self._mode_gen != mode_gen
+            or self.settings.active_mode == "off"
+            or not self.settings.now_playing_enabled
+            or not self.ble.connected
+        ):
+            return
         if track and track.is_playing and track.track_key:
             self._np_paused_at = 0.0
             if track.track_key == self._np_suppressed_key:
@@ -695,6 +741,12 @@ class StudioController:
                     scroll_text=self.settings.now_playing_scroll_text,
                 )
                 await self._push_frames(frames)
+                if (
+                    self._mode_gen != mode_gen
+                    or self.settings.active_mode == "off"
+                    or not self.settings.now_playing_enabled
+                ):
+                    return
                 self._np_active = True
                 self._np_last_key = track.track_key
             self._np_track = track
@@ -982,6 +1034,16 @@ async def _json_dict(req: Request) -> dict | None:
     except Exception:
         return None
     return body if isinstance(body, dict) else None
+
+
+def _parse_int(val: object, lo: int, hi: int) -> int:
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError("non-finite float")
+    try:
+        n = int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid int") from exc
+    return max(lo, min(hi, n))
 
 
 def _check_origin(request: Request, require_csrf: bool = False) -> bool:
@@ -1318,11 +1380,12 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         style = str(body.get("style", "pastel"))
         if style == "native":
             try:
-                idx = max(0, min(18, int(body.get("native_index", 0))))
-            except (TypeError, ValueError):
+                idx = _parse_int(body.get("native_index", 0), 0, 18)
+            except ValueError:
                 return JSONResponse({"error": "Некорректный индекс часов"}, status_code=400)
             col = hex_to_rgb(str(body.get("color", "#ff99cc")))
             ctrl._suppress_now_playing_on_manual()
+            ctrl._last_native_clock = (idx, col)
             ctrl.settings.active_mode = "native_clock"
             save_settings(ctrl.settings_path, ctrl.settings)
             await ctrl._ensure_screen_awake()
@@ -1349,10 +1412,11 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         color = hex_to_rgb(str(body.get("color", "#ff99cc")))
         bg = hex_to_rgb(str(body.get("bg", "#140a20")), (20, 10, 32))
         try:
-            speed_ms = max(45, min(350, int(body.get("speed_ms", 95))))
-        except (TypeError, ValueError):
+            speed_ms = _parse_int(body.get("speed_ms", 95), 45, 350)
+        except ValueError:
             return JSONResponse({"error": "Некорректная скорость"}, status_code=400)
         frames = render_scrolling_text(txt, color=color, bg=bg, speed_ms=speed_ms)
+        ctrl._last_custom_frames["text"] = list(frames)
         ctrl._suppress_now_playing_on_manual()
         ctrl.settings.active_mode = "text"
         save_settings(ctrl.settings_path, ctrl.settings)
@@ -1369,7 +1433,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         sent = False
         try:
             if action == "brightness":
-                val = max(0, min(100, int(body.get("value", 70))))
+                val = _parse_int(body.get("value", 70), 0, 100)
                 ctrl.settings.brightness = val
                 ctrl.settings.auto_brightness = False
                 if ctrl.settings.active_mode == "off":
@@ -1387,7 +1451,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 if sent:
                     ctrl._last_brightness = val
             elif action == "volume":
-                vol = max(0, min(15, int(body.get("value", ctrl.settings.volume))))
+                vol = _parse_int(body.get("value", ctrl.settings.volume), 0, 15)
                 ctrl.settings.volume = vol
                 save_settings(ctrl.settings_path, ctrl.settings)
                 sent = await ctrl.ble.send_command(*protocol.build_volume(vol))
@@ -1398,15 +1462,15 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 sent = await ctrl.ble.send_command(*protocol.build_keyboard_light(kb))
             elif action == "nightlight":
                 col = hex_to_rgb(str(body.get("color", "#ff9b54")))
-                br = max(5, min(100, int(body.get("brightness", 35))))
+                br = _parse_int(body.get("brightness", 35), 5, 100)
                 await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_light(col, br, 0))
             elif action == "visualizer":
-                idx = max(0, min(11, int(body.get("index", 0))))
+                idx = _parse_int(body.get("index", 0), 0, 11)
                 await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_visualizer(idx))
             elif action == "countdown":
-                mins = max(0, min(59, int(body.get("minutes", 25))))
+                mins = _parse_int(body.get("minutes", 25), 0, 59)
                 on = bool(body.get("on", True))
                 if on:
                     await ctrl._enter_manual_mode("keep")
@@ -1440,16 +1504,16 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         if body is None:
             return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
         try:
-            day_b = max(5, min(100, int(body.get("day_brightness", ctrl.settings.day_brightness))))
-            eve_b = max(5, min(100, int(body.get("evening_brightness", ctrl.settings.evening_brightness))))
-            night_b = max(5, min(100, int(body.get("night_brightness", ctrl.settings.night_brightness))))
-            interval_s = max(10, min(3600, int(body.get("playlist_interval_sec", ctrl.settings.playlist_interval_sec))))
+            day_b = _parse_int(body.get("day_brightness", ctrl.settings.day_brightness), 5, 100)
+            eve_b = _parse_int(body.get("evening_brightness", ctrl.settings.evening_brightness), 5, 100)
+            night_b = _parse_int(body.get("night_brightness", ctrl.settings.night_brightness), 5, 100)
+            interval_s = _parse_int(body.get("playlist_interval_sec", ctrl.settings.playlist_interval_sec), 10, 3600)
             slot_starts: dict[str, int] = {}
             for slot in scenes.TIME_SLOTS:
                 key = f"{slot}_start"
                 if key in body:
-                    slot_starts[key] = max(0, min(23, int(body[key])))
-        except (TypeError, ValueError):
+                    slot_starts[key] = _parse_int(body[key], 0, 23)
+        except ValueError:
             return JSONResponse({"error": "Некорректные числовые настройки"}, status_code=400)
         slot_modes: dict[str, str] = {}
         slot_themes: dict[str, str] = {}
@@ -1477,11 +1541,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             if not isinstance(body["auto_brightness"], bool):
                 return JSONResponse({"error": "Некорректное значение auto_brightness"}, status_code=400)
             new_auto_bright = body["auto_brightness"]
-        old_city = ctrl.settings.city
-        if new_city is not None:
-            ctrl.settings.city = new_city
-        if new_auto_bright is not None:
-            ctrl.settings.auto_brightness = new_auto_bright
+        bool_updates: dict[str, bool] = {}
         for bkey in (
             "onboarding_done",
             "auto_scenes",
@@ -1492,7 +1552,19 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             "notifications_enabled",
         ):
             if bkey in body:
-                setattr(ctrl.settings, bkey, bool(body[bkey]))
+                if not isinstance(body[bkey], bool):
+                    return JSONResponse({"error": f"Некорректное значение {bkey}"}, status_code=400)
+                bool_updates[bkey] = body[bkey]
+        old_city = ctrl.settings.city
+        old_notif = ctrl.settings.notifications_enabled
+        if new_city is not None:
+            ctrl.settings.city = new_city
+        if new_auto_bright is not None:
+            ctrl.settings.auto_brightness = new_auto_bright
+        for bkey, bval in bool_updates.items():
+            setattr(ctrl.settings, bkey, bval)
+        if "notifications_enabled" in bool_updates and bool_updates["notifications_enabled"] != old_notif:
+            ctrl.notifications.reset_permission_cache()
         for key, val in slot_starts.items():
             setattr(ctrl.settings, key, val)
         for key, val in slot_modes.items():
@@ -1614,8 +1686,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
         raw_frames_in = body.get("frames")
         try:
-            delay_ms = max(60, min(1000, int(body.get("delay_ms", 200))))
-        except (TypeError, ValueError):
+            delay_ms = _parse_int(body.get("delay_ms", 200), 60, 1000)
+        except ValueError:
             return JSONResponse({"error": "Некорректная задержка кадра"}, status_code=400)
         grids: list[list] = []
         if isinstance(raw_frames_in, list) and raw_frames_in:
@@ -1665,14 +1737,15 @@ def create_app(controller: StudioController | None = None) -> Starlette:
             async with ctrl._media_lock:
                 saved_item = await asyncio.to_thread(ctrl.library.add, buf.getvalue(), fname)
 
-        ctrl._suppress_now_playing_on_manual()
-        ctrl.settings.active_mode = "paint"
-        save_settings(ctrl.settings_path, ctrl.settings)
         if len(rgb_frames) > 1:
             try:
                 _anim, rgb_frames = _encode_within_ble_budget(rgb_frames)
             except ValueError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
+        ctrl._last_custom_frames["paint"] = list(rgb_frames)
+        ctrl._suppress_now_playing_on_manual()
+        ctrl.settings.active_mode = "paint"
+        save_settings(ctrl.settings_path, ctrl.settings)
         sent = await ctrl._push_frames(rgb_frames)
         return JSONResponse({"ok": True, "sent": sent, "item": saved_item, "frame_count": len(rgb_frames)})
 
@@ -1701,8 +1774,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         if body is None:
             return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
         try:
-            slot = max(0, min(2, int(body.get("slot", 0))))
-        except (TypeError, ValueError):
+            slot = _parse_int(body.get("slot", 0), 0, 2)
+        except ValueError:
             return JSONResponse({"error": "Некорректный номер слота"}, status_code=400)
         op = str(body.get("op", "show"))
         if op == "show":
@@ -1744,33 +1817,34 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         sent = False
         try:
             if kind == "native_clock":
-                idx = max(0, min(18, int(body.get("index", 0))))
+                idx = _parse_int(body.get("index", 0), 0, 18)
                 col = hex_to_rgb(str(body.get("color", "#ff99cc")))
                 ctrl._suppress_now_playing_on_manual()
+                ctrl._last_native_clock = (idx, col)
                 ctrl.settings.active_mode = "native_clock"
                 save_settings(ctrl.settings_path, ctrl.settings)
                 await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_clock(idx, col, True, True, True, True))
             elif kind == "visualizer":
-                idx = max(0, min(11, int(body.get("index", 0))))
+                idx = _parse_int(body.get("index", 0), 0, 11)
                 await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_visualizer(idx))
             elif kind == "light_effect":
-                eff = max(0, min(5, int(body.get("effect", 0))))
+                eff = _parse_int(body.get("effect", 0), 0, 5)
                 col = hex_to_rgb(str(body.get("color", "#ff9b54")))
-                br = max(5, min(100, int(body.get("brightness", ctrl.settings.brightness))))
+                br = _parse_int(body.get("brightness", ctrl.settings.brightness), 5, 100)
                 await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_light(col, br, eff))
             elif kind == "sleep_aid":
-                mode = max(0, min(24, int(body.get("sound_mode", 0))))
-                mins = max(1, min(255, int(body.get("minutes", 30))))
+                mode = _parse_int(body.get("sound_mode", 0), 0, 24)
+                mins = _parse_int(body.get("minutes", 30), 1, 255)
                 on = bool(body.get("on", True))
                 col = hex_to_rgb(str(body.get("color", "#ff8c42")))
                 if on:
                     await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_sleep(mins, mode, 45, col, 30, on))
             elif kind == "game":
-                gid = max(0, min(len(protocol.DITOO_GAMES), int(body.get("id", 0))))
+                gid = _parse_int(body.get("id", 0), 0, len(protocol.DITOO_GAMES))
                 if gid > 0:
                     await ctrl._enter_manual_mode("keep")
                 sent = await ctrl.ble.send_command(*protocol.build_game(gid))
@@ -1787,7 +1861,7 @@ def create_app(controller: StudioController | None = None) -> Starlette:
                 await ctrl._ensure_screen_awake()
                 sent = await ctrl.ble.send_command(*protocol.build_custom_channel())
             elif kind == "vj":
-                idx = max(0, min(15, int(body.get("index", 0))))
+                idx = _parse_int(body.get("index", 0), 0, 15)
                 ctrl._suppress_now_playing_on_manual()
                 ctrl.settings.active_mode = "vj"
                 ctrl.settings.active_id = str(idx)
@@ -1916,12 +1990,13 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         if body is None:
             return JSONResponse({"error": "Некорректный JSON"}, status_code=400)
         try:
-            left = max(0, min(99, int(body.get("left", 0))))
-            right = max(0, min(99, int(body.get("right", 0))))
-        except (TypeError, ValueError):
+            left = _parse_int(body.get("left", 0), 0, 99)
+            right = _parse_int(body.get("right", 0), 0, 99)
+        except ValueError:
             return JSONResponse({"error": "Некорректный счёт (0..99)"}, status_code=400)
         lcol = hex_to_rgb(str(body.get("left_color", "#ff6eaf")), (255, 110, 175))
         rcol = hex_to_rgb(str(body.get("right_color", "#5fe1ff")), (95, 225, 255))
+        ctrl._last_scoreboard_colors = (lcol, rcol)
         frame = themes.render_scoreboard_frame(left, right, lcol, rcol)
         await ctrl._enter_manual_mode("scoreboard", f"{left}:{right}")
         sent = await ctrl._push_frames([(frame, 1000)])
@@ -1939,8 +2014,8 @@ def create_app(controller: StudioController | None = None) -> Starlette:
         icon = str(body.get("icon", "bell")).strip().lower()
         color = hex_to_rgb(str(body.get("color", "#ffbee1")), (255, 190, 225))
         try:
-            dur = max(3, min(60, int(body.get("duration_sec", 12))))
-        except (TypeError, ValueError):
+            dur = _parse_int(body.get("duration_sec", 12), 3, 60)
+        except ValueError:
             return JSONResponse({"error": "Некорректная длительность (3..60с)"}, status_code=400)
         sent = await ctrl.push_alert(text, icon=icon, color=color, duration_sec=dur)
         return JSONResponse({"ok": True, "sent": sent, "duration_sec": dur})

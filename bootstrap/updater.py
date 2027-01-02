@@ -244,17 +244,24 @@ def _fetch_latest_assets(repo: str = GITHUB_REPO) -> tuple[str, dict[str, str]]:
     return tag, assets
 
 
-def _wait_pid_exit(pid: int, timeout: float = 15.0) -> None:
+def _wait_pid_exit(pid: int, timeout: float = 15.0) -> bool:
     if pid <= 0 or os.name != "nt":
         time.sleep(1.5)
-        return
+        return True
     SYNCHRONIZE = 0x00100000
+    WAIT_OBJECT_0 = 0x00000000
     k32 = ctypes.windll.kernel32
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.WaitForSingleObject.restype = ctypes.c_uint32
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
     handle = k32.OpenProcess(SYNCHRONIZE, False, pid)
     if not handle:
-        return
+        return True
     try:
-        k32.WaitForSingleObject(handle, int(timeout * 1000))
+        return k32.WaitForSingleObject(handle, int(timeout * 1000)) == WAIT_OBJECT_0
     finally:
         k32.CloseHandle(handle)
 
@@ -390,8 +397,10 @@ def activate_verified_bundle(
         write_json_atomic(root / "state" / "last_update.json", {"ok": False, "message": msg, "ts": time.time()})
         return False, msg
 
-    if wait_pid > 0:
-        _wait_pid_exit(wait_pid, timeout=15.0)
+    if wait_pid > 0 and not _wait_pid_exit(wait_pid, timeout=15.0):
+        msg = f"Не удалось дождаться завершения процесса (PID {wait_pid}); обновление v{new_ver} отложено"
+        write_json_atomic(root / "state" / "last_update.json", {"ok": False, "message": msg, "ts": time.time()})
+        return False, msg
 
     old_backup: Path | None = None
     try:
@@ -437,6 +446,9 @@ def activate_verified_bundle(
                 shutil.rmtree(failed_dir, ignore_errors=True)
             except OSError:
                 pass
+        elif target_dir.exists() and target_dir != cur_dir:
+            shutil.rmtree(target_dir, ignore_errors=True)
+        write_json_atomic(root / "state" / "transaction.json", {"state": "rolled_back", "failed": new_ver, "restored": cur_ver, "ts": time.time()})
         write_json_atomic(root / "state" / "last_update.json", {"ok": False, "message": deps_msg, "ts": time.time()})
         if restart_after:
             try:

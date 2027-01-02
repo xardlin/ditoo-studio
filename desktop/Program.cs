@@ -232,7 +232,7 @@ namespace DitooStudio
         private bool _powerSubscribed;
         private bool _resourcesDisposed;
         private string _serverUrl = "";
-        private string _csrfToken = "";
+        private volatile string _csrfToken = "";
         private string _lastTrayTip = "";
         private string _lastStatusText = "";
         private string _lastOffText = "";
@@ -657,7 +657,17 @@ namespace DitooStudio
                     if (_forceExit || IsDisposed || _webView == null) return;
                     try
                     {
-                        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited
+                        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+                        {
+                            try { Controls.Remove(_webView); } catch { }
+                            try { _webView.Dispose(); } catch { }
+                            _webView = null;
+                            _splashLabel.Text = "Процесс WebView2 завершился.\nПанель доступна в браузере: " + _serverUrl;
+                            _splashLabel.Visible = true;
+                            _splashLabel.BringToFront();
+                            if (Visible) OpenAppFallback();
+                        }
+                        else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited
                             || e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
                             _webView.Reload();
                     }
@@ -752,7 +762,9 @@ namespace DitooStudio
                     req.Method = "POST";
                     req.ContentType = "application/json";
                     req.Timeout = 3000;
-                    if (!string.IsNullOrEmpty(_csrfToken)) req.Headers["X-Ditoo-Token"] = _csrfToken;
+                    req.ReadWriteTimeout = 3000;
+                    string csrfToken = _csrfToken;
+                    if (!string.IsNullOrEmpty(csrfToken)) req.Headers["X-Ditoo-Token"] = csrfToken;
                     byte[] bytes = Encoding.UTF8.GetBytes(jsonBody);
                     req.ContentLength = bytes.Length;
                     using (var st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);

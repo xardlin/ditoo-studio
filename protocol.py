@@ -111,6 +111,33 @@ def chunk_bytes(data: bytes, chunk_size: int = 20) -> list[bytes]:
 MAX_RESPONSE_FRAME = 1024
 
 
+def _try_parse_response_at(buffer: bytes, offset: int) -> tuple[DeviceResponse, int] | None:
+    total = len(buffer)
+    if total - offset < 9 or buffer[offset] != 0x01:
+        return None
+    field_len = struct.unpack_from("<H", buffer, offset + 1)[0]
+    size = field_len + 4
+    if size < 9 or size > MAX_RESPONSE_FRAME or total - offset < size:
+        return None
+    frame = buffer[offset : offset + size]
+    if frame[3] != 0x04 or frame[-1] != 0x02:
+        return None
+    expected = checksum16(frame[1:-3])
+    actual = struct.unpack_from("<H", frame, size - 3)[0]
+    if expected != actual:
+        return None
+    ack_byte = frame[5]
+    return (
+        DeviceResponse(
+            original_command=frame[4],
+            ack=(ack_byte == 0x55),
+            ack_byte=ack_byte,
+            data=bytes(frame[6:-3]),
+        ),
+        offset + size,
+    )
+
+
 def parse_response_stream(buffer: bytes) -> tuple[list[DeviceResponse], bytes]:
     """Parse complete 0x01..0x02 response frames, returning (responses, remainder)."""
     responses: list[DeviceResponse] = []
@@ -125,24 +152,17 @@ def parse_response_stream(buffer: bytes) -> tuple[list[DeviceResponse], bytes]:
         if size < 9 or size > MAX_RESPONSE_FRAME:
             offset += 1
             continue
+        if total - offset >= 4 and buffer[offset + 3] != 0x04:
+            offset += 1
+            continue
         if total - offset < size:
             break
-        frame = buffer[offset : offset + size]
-        if frame[-1] == 0x02 and frame[3] == 0x04:
-            expected = checksum16(frame[1:-3])
-            actual = struct.unpack_from("<H", frame, size - 3)[0]
-            if expected == actual:
-                ack_byte = frame[5]
-                responses.append(
-                    DeviceResponse(
-                        original_command=frame[4],
-                        ack=(ack_byte == 0x55),
-                        ack_byte=ack_byte,
-                        data=bytes(frame[6:-3]),
-                    )
-                )
-                offset += size
-                continue
+        parsed = _try_parse_response_at(buffer, offset)
+        if parsed is not None:
+            resp, next_off = parsed
+            responses.append(resp)
+            offset = next_off
+            continue
         offset += 1
     return responses, bytes(buffer[offset:])
 

@@ -5,6 +5,7 @@ import collections
 import importlib.metadata
 import json
 import logging
+import math
 import platform
 import re
 import time
@@ -28,10 +29,12 @@ ALLOWED_UPDATE_HOSTS = {
 }
 
 _REDACT_PATTERNS = [
-    (re.compile(r"[A-Za-z]:\\Users\\[^\\\s]+", re.IGNORECASE), lambda _m: r"C:\Users\<USER>"),
+    (re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"']+", re.IGNORECASE), lambda _m: r"C:\Users\<USER>"),
     (re.compile(r"/bot\d+:[A-Za-z0-9_-]+/"), "/bot<REDACTED>/"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+"), r"\1 <REDACTED>"),
+    (re.compile(r'(?i)"(token|password|secret|key|api_key|access_token|authorization)"\s*:\s*"[^"]*"'), r'"\1": "<REDACTED>"'),
     (re.compile(r"(?i)(token|password|secret|key)=([^\s&]+)"), r"\1=<REDACTED>"),
-    (re.compile(r"\b([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b"), "<BT-MAC>"),
+    (re.compile(r"\b([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"), "<BT-MAC>"),
 ]
 
 
@@ -164,11 +167,22 @@ def check_latest_release(
     cache: dict[str, Any] = {}
     if cache_path.exists():
         try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
         except Exception:
             cache = {}
 
-    if not force and cache.get("checked_at") and now - float(cache["checked_at"]) < UPDATE_CACHE_SEC:
+    checked_at = cache.get("checked_at")
+    try:
+        checked_ts = (
+            float(checked_at)
+            if checked_at is not None and not isinstance(checked_at, bool)
+            else 0.0
+        )
+    except (TypeError, ValueError):
+        checked_ts = 0.0
+    if not force and checked_ts > 0 and math.isfinite(checked_ts) and now - checked_ts < UPDATE_CACHE_SEC:
         latest = str(cache.get("latest_version") or current_version)
         return {
             **cache,

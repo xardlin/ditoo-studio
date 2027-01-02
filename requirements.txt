@@ -6,3 +6,6 @@ python-multipart>=0.0.12
 pynacl>=1.5
 winrt-Windows.Media.Control>=3.0; sys_platform == "win32"
 winrt-Windows.Storage.Streams>=3.0; sys_platform == "win32"
+winrt-Windows.UI.Notifications>=3.0; sys_platform == "win32"
+winrt-Windows.UI.Notifications.Management>=3.0; sys_platform == "win32"
+winrt-Windows.ApplicationModel>=3.0; sys_platform == "win32"

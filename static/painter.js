@@ -190,7 +190,14 @@ function initPainter() {
     };
   }
 
+  let submitting = false;
   const submitPaint = async (save) => {
+    if (submitting) return;
+    submitting = true;
+    const sendBtn = $("paintSendBtn");
+    const saveBtn = $("paintSaveBtn");
+    if (sendBtn) sendBtn.disabled = true;
+    if (saveBtn) saveBtn.disabled = true;
     const snap = frames.map((f) => f.slice());
     const delayMs = getDelayMs();
     try {
@@ -198,11 +205,21 @@ function initPainter() {
         ? { frames: snap, delay_ms: delayMs, save, name: $("paintName").value.trim() || "анимация" }
         : { pixels: snap[0], save, name: $("paintName").value.trim() || "рисунок" };
       const res = await api("/api/paint", { method: "POST", body: JSON.stringify(payload) });
+      if (save && res.item) loadMedia();
+      if (res && res.sent === false) {
+        toast(save ? `Сохранено: ${res.item?.name || "рисунок"} (колонка не в сети)` : "Не удалось отправить рисунок");
+        return;
+      }
       setPreview(snap, snap.length > 1 ? delayMs : 500);
       $("activeLabel").textContent = "🎨 Мой рисунок";
       toast(save ? "Сохранено и показано на колонке!" : "Рисунок отправлен на колонку!");
-      if (save && res.item) loadMedia();
-    } catch (e) { toast(e.message || "Не удалось отправить рисунок"); }
+    } catch (e) {
+      toast(e.message || "Не удалось отправить рисунок");
+    } finally {
+      submitting = false;
+      if (sendBtn) sendBtn.disabled = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
   };
   if ($("paintSendBtn")) $("paintSendBtn").onclick = () => submitPaint(false);
   if ($("paintSaveBtn")) $("paintSaveBtn").onclick = () => submitPaint(true);

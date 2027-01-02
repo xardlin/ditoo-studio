@@ -104,7 +104,8 @@ def build_release(version: str, seq: int, notes: str, dry_run: bool = False, bui
         raise SystemExit(f"Signing key missing: {KEY_FILE}")
     sk = SigningKey(bytes.fromhex(KEY_FILE.read_text(encoding="utf-8").strip()))
 
-    (APP_DIR / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    if not dry_run:
+        (APP_DIR / "VERSION").write_text(f"{version}\n", encoding="utf-8")
     out_dir = DIST_DIR / f"v{version}"
     if not dry_run and (out_dir / f"DitooStudio-Setup-v{version}.exe").exists():
         raise SystemExit(
@@ -200,7 +201,15 @@ def build_release(version: str, seq: int, notes: str, dry_run: bool = False, bui
     return out_dir
 
 
-def publish_existing(out_dir: Path, version: str, notes: str) -> Path:
+def publish_existing(
+    out_dir: Path,
+    version: str,
+    notes: str,
+    *,
+    expected_seq: int | None = None,
+    pubkey_hex: str | None = None,
+    dry_run: bool = False,
+) -> Path:
     expected = [
         f"ditoo-studio-v{version}.zip",
         "release-manifest.json",
@@ -223,6 +232,25 @@ def publish_existing(out_dir: Path, version: str, notes: str) -> Path:
         actual = _sha256(out_dir / fn).lower()
         if actual != recorded[fn]:
             raise SystemExit(f"SHA-256 mismatch for {fn}: {actual} vs {recorded[fn]}")
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from bootstrap import verify_release
+
+    try:
+        manifest = verify_release.verify_manifest(
+            (out_dir / "release-manifest.json").read_bytes(),
+            (out_dir / "release-manifest.json.sig").read_bytes(),
+            pubkey_hex=pubkey_hex or verify_release.PUBKEY_HEX,
+        )
+        if manifest["version"] != version:
+            raise verify_release.VerificationError(f"Версия манифеста {manifest['version']!r} != {version!r}")
+        if expected_seq is not None and int(manifest["release_sequence"]) != expected_seq:
+            raise verify_release.VerificationError(f"release_sequence {manifest['release_sequence']} != {expected_seq}")
+        verify_release.verify_archive(out_dir / f"ditoo-studio-v{version}.zip", manifest)
+    except verify_release.VerificationError as exc:
+        raise SystemExit(f"Release Ed25519 verification failed: {exc}") from exc
+    if dry_run:
+        return out_dir
     tag = f"v{version}"
     assets = [str(out_dir / fn) for fn in expected] + [str(sums_path)]
     cmd = [
@@ -249,7 +277,7 @@ def main() -> None:
     ap.add_argument("--publish-existing", action="store_true", help="Verify SHA256SUMS and upload existing desktop artifacts without rebuilding")
     args = ap.parse_args()
     if args.publish_existing:
-        publish_existing(DIST_DIR / f"v{args.version}", args.version, args.notes)
+        publish_existing(DIST_DIR / f"v{args.version}", args.version, args.notes, expected_seq=args.seq, dry_run=args.dry_run)
     else:
         build_release(args.version, args.seq, args.notes, dry_run=args.dry_run)
 

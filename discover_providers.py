@@ -21,7 +21,7 @@ DIVOOM_TTL_SEC = 5 * 60
 DIVOOM_NEG_TTL_SEC = 5 * 60
 DIVOOM_MAX_CACHE_FILES = 400
 DIVOOM_PRUNE_MIN_AGE_SEC = 60
-DIVOOM_ID_RE = re.compile(r"^\d{1,10}$")
+DIVOOM_ID_RE = re.compile(r"^\d{1,10}$", re.ASCII)
 
 PF_CACHE_TTL_SEC = 24 * 3600
 PF_IMAGE_BASE = "https://raw.githubusercontent.com/keschyfoo/pixel-frames/main/images"
@@ -33,7 +33,7 @@ PF_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:gif|png)$", re.IGNORECASE)
 PF_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 
 LAMETRIC_TTL_SEC = 10 * 60
-LAMETRIC_ID_RE = re.compile(r"^\d{1,10}$")
+LAMETRIC_ID_RE = re.compile(r"^\d{1,10}$", re.ASCII)
 LAMETRIC_THUMB_BASE = "https://developer.lametric.com/content/apps/icon_thumbs"
 
 ALLOWED_PROVIDER_HOSTS = frozenset({
@@ -237,7 +237,7 @@ def search_divoom(
             if entry.get("FileSize") != 1:
                 continue
             gid = str(entry.get("GalleryId", "")).strip()
-            if not DIVOOM_ID_RE.match(gid):
+            if not DIVOOM_ID_RE.fullmatch(gid):
                 continue
             raw_name = str(entry.get("FileName") or "").strip()
             clean_name = re.sub(r"\s+", " ", raw_name)[:80]
@@ -355,7 +355,7 @@ def _prune_divoom_disk_cache(cache_dir: Path) -> None:
 
 def fetch_divoom_gif_bytes(data_dir: Path, gallery_id: str) -> bytes:
     gid = str(gallery_id).strip()
-    if not DIVOOM_ID_RE.match(gid):
+    if not DIVOOM_ID_RE.fullmatch(gid):
         raise ValueError("Invalid Divoom gallery ID")
 
     cache_dir = Path(data_dir) / "cache" / "divoom"
@@ -573,7 +573,7 @@ def _parse_lametric_page(raw_icons: list, eff_cat: str, eff_anim: bool) -> list[
         if not isinstance(entry, dict):
             continue
         iid = str(entry.get("id", "")).strip()
-        if not LAMETRIC_ID_RE.match(iid):
+        if not LAMETRIC_ID_RE.fullmatch(iid):
             continue
         animated = entry.get("type") == 1
         if eff_anim and not animated:

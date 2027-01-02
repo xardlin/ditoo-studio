@@ -21,6 +21,13 @@ if "%~1"=="" (
 ) else (
   "%PY%" -X utf8 "%APP_DIR%bootstrap\updater.py" --zip "%~1" --no-restart
 )
+set "UPD_EXIT=%errorlevel%"
+if not "%UPD_EXIT%"=="0" (
+  echo.
+  echo [ОШИБКА] Обновление не выполнено ^(код %UPD_EXIT%^).
+  pause
+  exit /b %UPD_EXIT%
+)
 echo.
 echo После обновления запустите start.bat
 pause

@@ -293,9 +293,20 @@ def test_multiframe_paint_volume_scoreboard_alert_and_notifications(tmp_path):
     assert ctrl.settings.active_mode == "scoreboard"
     assert ctrl.settings.active_id == "3:14"
 
-    # Alert saves previous mode and sets active timer
-    ra = client.post("/api/alert", json={"text": "Чай готов!", "icon": "heart", "duration_sec": 10}, headers=_csrf_headers())
+    # Alert saves previous mode and sets active timer (requires connected BLE after B4)
+    class _ConnectedAlertBle:
+        connected = True
+        async def send_animation(self, _anim, **_kw): return True
+        async def send_still(self, _rgb, **_kw): return True
+        async def set_brightness(self, _val): return True
+    prev_ble = ctrl.ble
+    ctrl.ble = _ConnectedAlertBle()
+    try:
+        ra = client.post("/api/alert", json={"text": "Чай готов!", "icon": "heart", "duration_sec": 10}, headers=_csrf_headers())
+    finally:
+        ctrl.ble = prev_ble
     assert ra.status_code == 200
+    assert ra.json()["sent"] is True
     assert ctrl._alert_until > 0
     assert ctrl._alert_saved_mode == "scoreboard"
 

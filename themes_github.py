@@ -9,6 +9,7 @@ import colorsys
 import ctypes
 import math
 import random
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -16,6 +17,8 @@ from PIL import Image
 
 SIZE = 16
 ASSETS_DIR = Path(__file__).resolve().parent / "assets" / "weather_hd"
+_HD_CACHE_LOCK = threading.Lock()
+_HD_SPRITE_CACHE: dict[tuple[Path, int, int], list[tuple[bytes, int]]] = {}
 Rgb = tuple[int, int, int]
 
 
@@ -51,6 +54,11 @@ def _rect(g: list[Rgb], x: int, y: int, w: int, h: int, c: Rgb) -> None:
 
 def _load_hd_sprite(name: str, delay_ms: int = 120, max_frames: int = 18) -> list[tuple[bytes, int]]:
     path = ASSETS_DIR / f"{name}.png"
+    key = (path, delay_ms, max_frames)
+    with _HD_CACHE_LOCK:
+        cached = _HD_SPRITE_CACHE.get(key)
+        if cached is not None:
+            return list(cached)
     if not path.exists():
         return [(_pack(_blank((12, 18, 36))), 500)]
     with Image.open(path) as im:
@@ -65,7 +73,9 @@ def _load_hd_sprite(name: str, delay_ms: int = 120, max_frames: int = 18) -> lis
             bg = Image.new("RGBA", (16, 16), (0, 0, 0, 255))
             bg.paste(crop, (0, 0), crop)
             frames.append((bg.convert("RGB").tobytes(), delay_ms))
-        return frames
+    with _HD_CACHE_LOCK:
+        _HD_SPRITE_CACHE[key] = frames
+    return list(frames)
 
 
 def render_plasma() -> list[tuple[bytes, int]]:

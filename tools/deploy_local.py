@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -30,23 +31,42 @@ def _parse_tasklist_pids(output: str, image_name: str = "DitooStudio.exe") -> li
     return pids
 
 
-def stop_ditoo_only() -> None:
-    subprocess.run(
-        ["taskkill", "/IM", "DitooStudio.exe", "/F", "/T"],
-        capture_output=True,
+def _find_pids_by_path(exe_path: Path) -> list[str]:
+    target = os.path.normcase(str(exe_path.resolve()))
+    name = exe_path.name.replace("'", "''")
+    ps = (
+        f"Get-CimInstance Win32_Process -Filter \"Name='{name}'\" | "
+        "Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress"
     )
-    out = ""
+    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        raw = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return []
+    rows = raw if isinstance(raw, list) else [raw]
+    pids: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ep = row.get("ExecutablePath")
+        pid = row.get("ProcessId")
+        if ep and pid is not None and os.path.normcase(str(Path(ep).resolve())) == target:
+            pids.append(str(pid))
+    return pids
+
+
+def stop_ditoo_only(exe_path: Path = EXE_PATH) -> None:
+    for pid in _find_pids_by_path(exe_path):
+        subprocess.run(["taskkill", "/PID", pid, "/F", "/T"], capture_output=True)
+    pids: list[str] = []
     for _ in range(40):
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq DitooStudio.exe", "/NH", "/FO", "CSV"],
-            capture_output=True,
-            text=True,
-        ).stdout
-        if "DitooStudio.exe".lower() not in out.lower():
+        pids = _find_pids_by_path(exe_path)
+        if not pids:
             return
         time.sleep(0.25)
-    pids = _parse_tasklist_pids(out, "DitooStudio.exe")
-    pid_info = ", ".join(pids) if pids else (out.strip() or "unknown")
+    pid_info = ", ".join(pids) if pids else "unknown"
     raise SystemExit(f"DitooStudio.exe still running (PID: {pid_info}) — aborting deploy before copy")
 
 
@@ -79,7 +99,7 @@ def sync_requirements(rt_py: Path, req_path: Path) -> None:
         raise SystemExit(
             f"uv pip install failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
         )
-    tmp = stamp_path.parent / (stamp_path.name + ".tmp")
+    tmp = stamp_path.with_name(f"{stamp_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     tmp.write_text(sha + "\n", encoding="utf-8")
     os.replace(tmp, stamp_path)
     print(f"Updated {stamp_path}.")
@@ -108,6 +128,14 @@ def main() -> None:
         shutil.copy2(src, dst)
         copied += 1
 
+    for rel in pub.PORTABLE_EXTRAS:
+        src = ROOT / rel
+        dst = INSTALL_DIR / rel
+        if src.exists() and not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied += 1
+
     built_exe = ROOT / "out" / "ditoo_desktop" / "shell" / "DitooStudio.exe"
     if not built_exe.exists():
         print(
@@ -135,7 +163,7 @@ def main() -> None:
         "use_root": True,
         "updated_at": time.time(),
     }
-    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp = STATE_FILE.with_name(f"{STATE_FILE.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     tmp.write_text(json.dumps(active, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
     print(f"Copied {copied} UPDATE_FILES, updated {STATE_FILE}.")

@@ -16,14 +16,17 @@ DEFAULT_DATA_DIR = Path(r"\\192.168.1.100\share\ditoo_feedback")
 _TID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
-def _load_json(path: Path, default):
+def _load_json(path: Path, default, *, strict: bool = True):
     if not path.exists():
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
-        print(f"Error: failed to read JSON {path}: {exc}", file=sys.stderr)
-        sys.exit(1)
+        level = "Error" if strict else "Warning"
+        print(f"{level}: failed to read JSON {path}: {exc}", file=sys.stderr)
+        if strict:
+            sys.exit(1)
+        return default
 
 
 def _save_json(path: Path, data) -> None:
@@ -41,8 +44,19 @@ def _migrate_legacy(data_dir: Path) -> None:
     tdir.mkdir(parents=True, exist_ok=True)
     bak = data_dir / "tickets.json.bak"
     if not bak.exists():
-        bak.write_bytes(legacy.read_bytes())
-    raw = _load_json(legacy, [])
+        tmp = bak.with_name(f"{bak.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        try:
+            tmp.write_bytes(legacy.read_bytes())
+            os.replace(tmp, bak)
+        except OSError as exc:
+            print(f"Warning: failed to backup legacy {legacy}: {exc}", file=sys.stderr)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    raw = _load_json(legacy, None, strict=False)
+    if raw is None:
+        return
     if isinstance(raw, list):
         for it in raw:
             if isinstance(it, dict) and _TID_RE.fullmatch(str(it.get("id", ""))):
@@ -50,7 +64,10 @@ def _migrate_legacy(data_dir: Path) -> None:
                 if not tp.exists():
                     _save_json(tp, it)
     if legacy.exists():
-        os.replace(legacy, data_dir / "tickets.json.migrated")
+        try:
+            os.replace(legacy, data_dir / "tickets.json.migrated")
+        except OSError as exc:
+            print(f"Warning: failed to archive legacy {legacy}: {exc}", file=sys.stderr)
 
 
 def _load_all_tickets(data_dir: Path) -> tuple[list[dict], dict[str, Path]]:
@@ -61,10 +78,17 @@ def _load_all_tickets(data_dir: Path) -> tuple[list[dict], dict[str, Path]]:
     items: list[dict] = []
     paths: dict[str, Path] = {}
     for p in sorted(tdir.glob("*.json")):
-        data = _load_json(p, None)
+        data = _load_json(p, None, strict=False)
         if isinstance(data, dict) and data.get("id"):
             items.append(data)
-            paths[str(data["id"]).lower()] = p
+            key = str(data["id"]).lower()
+            if key in paths:
+                print(
+                    f"Warning: duplicate case-insensitive ticket id {data['id']!r}: keeping {paths[key].name}, skipping {p.name}",
+                    file=sys.stderr,
+                )
+            else:
+                paths[key] = p
     items.sort(key=lambda x: int(x.get("created_at", 0) or 0))
     return items, paths
 
@@ -140,8 +164,13 @@ def main() -> None:
                 print("Telegram notification skipped (no chat_id).")
         elif args.cmd == "announce":
             subs = _load_json(subs_path, {})
+            if not isinstance(subs, dict):
+                print(f"Warning: expected dict in {subs_path}, got {type(subs).__name__}", file=sys.stderr)
+                subs = {}
             sent = 0
             for s in subs.values():
+                if not isinstance(s, dict) or not s.get("chat_id"):
+                    continue
                 try:
                     if _tg_send(int(s["chat_id"]), args.message):
                         sent += 1

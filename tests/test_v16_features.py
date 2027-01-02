@@ -761,6 +761,16 @@ def test_publish_release_update_files_and_requirements():
     reqs = (STUDIO_DIR / "requirements.txt").read_text(encoding="utf-8")
     assert "winrt-Windows.Media.Control" in reqs
     assert "winrt-Windows.Storage.Streams" in reqs
+    assert "winrt-Windows.UI.Notifications" in reqs
+    assert "winrt-Windows.UI.Notifications.Management" in reqs
+    assert "winrt-Windows.ApplicationModel" in reqs
+    build_src = (STUDIO_DIR / "tools" / "build_ditoo_desktop.py").read_text(encoding="utf-8")
+    for mod in (
+        "winrt.windows.ui.notifications",
+        "winrt.windows.ui.notifications.management",
+        "winrt.windows.applicationmodel",
+    ):
+        assert mod in build_src
 
 
 def test_desktop_program_cs_static_sanity():

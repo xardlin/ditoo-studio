@@ -153,6 +153,9 @@ class DitooBleManager:
             if not fut.done():
                 fut.cancel()
         self._reply_waiters.clear()
+        if self.status.state == "connected":
+            self.status.state = "disconnected"
+            self.status.message = "Связь потеряна, переподключение…"
         if client is not None:
             try:
                 await client.stop_notify(protocol.NOTIFY_UUID)
@@ -273,7 +276,7 @@ class DitooBleManager:
                     )
                     await self._send_locked(*protocol.build_datetime())
 
-                if self._reconnect_gen != gen:
+                if self._reconnect_gen != gen or not client.is_connected or self._disconnect_event.is_set():
                     continue
 
                 self.status.state = "connected"
@@ -358,6 +361,8 @@ class DitooBleManager:
         if not self.connected:
             return False
         async with self._write_lock:
+            if not self.connected:
+                return False
             return await self._send_locked(opcode, payload)
 
     async def send_still(self, rgb_bytes: bytes) -> bool:
@@ -445,7 +450,11 @@ class DitooBleManager:
             return False
         cmds = protocol.build_slot_commands(slot, anim_bytes)
         async with self._write_lock:
+            if not self.connected:
+                return False
             for idx, (op, payload) in enumerate(cmds):
+                if not self.connected:
+                    return False
                 ok = await self._send_locked(op, payload, timeout=4.0)
                 if not ok:
                     return False
